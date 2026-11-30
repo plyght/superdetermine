@@ -22,36 +22,38 @@ fn openGrDir(io: std.Io, alloc: std.mem.Allocator, gr_dir: []const u8) !Store {
 }
 
 /// Copy one object's raw bytes from `from` to `to` if not already present.
-fn copyObject(from: *Store, to: *Store, o: Oid) !void {
+fn copyObject(from: anytype, to: *Store, o: Oid) !void {
     if (to.has(o)) return;
     const raw = try from.readRaw(o);
     defer from.alloc.free(raw);
     _ = try to.writeRaw(raw);
 }
 
+fn copyAndDecode(comptime T: type, from: anytype, to: *Store, o: Oid) !T {
+    const raw = try from.readRaw(o);
+    defer from.alloc.free(raw);
+    if (!to.has(o)) _ = try to.writeRaw(raw);
+    return T.decode(from.alloc, raw);
+}
+
 /// Core sparse transfer: copy the change, its root tree, and — for every tree
 /// entry whose path begins with `prefix` — the blob plus all of its chunks.
 /// The result is a partial tree in `to`: only prefix paths are hydrated.
-fn transfer(from: *Store, to: *Store, branch: []const u8, prefix: []const u8) !Oid {
+pub fn transfer(from: anytype, to: *Store, branch: []const u8, prefix: []const u8) !Oid {
     const change_oid = try from.readRef(branch);
 
     // change object
-    try copyObject(from, to, change_oid);
-    const change = try from.readChange(change_oid);
+    const change = try copyAndDecode(object.Change, from, to, change_oid);
     defer object.freeChange(from.alloc, change);
 
     // root tree object
-    try copyObject(from, to, change.tree);
-    const tree = try from.readTree(change.tree);
+    const tree = try copyAndDecode(object.Tree, from, to, change.tree);
     defer object.freeTree(from.alloc, tree);
 
     // blobs + chunks under the prefix
     for (tree.entries) |e| {
         if (!std.mem.startsWith(u8, e.path, prefix)) continue;
-        try copyObject(from, to, e.blob);
-        const raw = try from.readRaw(e.blob);
-        defer from.alloc.free(raw);
-        const blob = try object.Blob.decode(from.alloc, raw);
+        const blob = try copyAndDecode(object.Blob, from, to, e.blob);
         defer from.alloc.free(blob.chunks);
         for (blob.chunks) |c| try copyObject(from, to, c);
     }
@@ -97,6 +99,7 @@ pub fn fetchObject(dst: *Store, src_gr_dir: []const u8, o: Oid) !void {
 
 const missing_marker: u32 = 0xFFFF_FFFF;
 const line_buf_len = 256;
+const want_batch_size = 8;
 
 fn writeAllFlush(w: *std.Io.Writer, bytes: []const u8) !void {
     try w.writeAll(bytes);
@@ -200,7 +203,7 @@ const Conn = struct {
     sr: net.Stream.Reader,
     sw: net.Stream.Writer,
     rbuf: [4096]u8 = undefined,
-    wbuf: [line_buf_len]u8 = undefined,
+    wbuf: [want_batch_size * ("WANT ".len + Oid.len * 2 + 1)]u8 = undefined,
 
     alloc: std.mem.Allocator,
 
@@ -231,20 +234,43 @@ const Conn = struct {
 
     /// Request one object; returns raw bytes owned by `alloc`, or ObjectMissing.
     fn want(c: *Conn, alloc: std.mem.Allocator, o: Oid) ![]u8 {
+        try c.requestWant(o);
+        try c.writer().flush();
+        return c.readWant(alloc);
+    }
+
+    fn requestWant(c: *Conn, o: Oid) !void {
         var hex: [Oid.len * 2]u8 = undefined;
         try c.writer().print("WANT {s}\n", .{o.toHex(&hex)});
-        try c.writer().flush();
+    }
+
+    fn readWant(c: *Conn, alloc: std.mem.Allocator) ![]u8 {
         const len = try c.reader().takeInt(u32, .big);
         if (len == missing_marker) return Error.ObjectMissing;
         return c.reader().readAlloc(alloc, len);
     }
 
     fn ref(c: *Conn, branch: []const u8) !Oid {
-        try c.writer().print("REF {s}\n", .{branch});
+        try c.requestRef(branch);
         try c.writer().flush();
+        return c.readRef();
+    }
+
+    fn requestRef(c: *Conn, branch: []const u8) !void {
+        try c.writer().print("REF {s}\n", .{branch});
+    }
+
+    fn readRef(c: *Conn) !Oid {
         const line = try readLine(c.reader());
         if (std.mem.eql(u8, line, "MISSING")) return Error.ObjectMissing;
         return Oid.fromHex(line) catch Error.ProtocolError;
+    }
+
+    fn beginThinFetch(c: *Conn, branch: []const u8) !Oid {
+        try c.requestRef(branch);
+        try c.writer().writeAll("REFS\n");
+        try c.writer().flush();
+        return c.readRef();
     }
 
     fn head(c: *Conn, alloc: std.mem.Allocator) ![]u8 {
@@ -255,9 +281,7 @@ const Conn = struct {
         return alloc.dupe(u8, line);
     }
 
-    fn refs(c: *Conn, alloc: std.mem.Allocator) ![]RefTip {
-        try c.writer().writeAll("REFS\n");
-        try c.writer().flush();
+    fn readRefs(c: *Conn, alloc: std.mem.Allocator) ![]RefTip {
         var out: std.ArrayList(RefTip) = .empty;
         errdefer freeRefTips(alloc, out.items);
         errdefer out.deinit(alloc);
@@ -296,24 +320,68 @@ pub fn freeRefTips(alloc: std.mem.Allocator, refs: []const RefTip) void {
     for (refs) |r| alloc.free(r.name);
 }
 
-fn wantInto(c: *Conn, dst: *Store, o: Oid, filled: *Filled) !void {
-    if (dst.has(o)) return;
-    const raw = c.want(dst.alloc, o) catch |e| switch (e) {
-        Error.ObjectMissing => return,
+fn fetchChange(c: *Conn, dst: *Store, o: Oid, filled: *Filled) !?object.Change {
+    if (!dst.has(o)) {
+        try c.requestWant(o);
+        try c.writer().flush();
+        if (try receiveWant(c, dst, o, filled)) |raw| {
+            defer dst.alloc.free(raw);
+            return object.Change.decode(dst.alloc, raw) catch null;
+        }
+    }
+    return dst.readChange(o) catch null;
+}
+
+fn receiveWant(c: *Conn, dst: *Store, o: Oid, filled: *Filled) !?[]u8 {
+    const raw = c.readWant(dst.alloc) catch |e| switch (e) {
+        Error.ObjectMissing => return null,
         else => return e,
     };
-    defer dst.alloc.free(raw);
-    if (!Oid.ofBytes(raw).eql(o)) return Error.ProtocolError;
-    _ = try dst.writeRaw(raw);
+    errdefer dst.alloc.free(raw);
+    dst.writeRawMatching(o, raw) catch |err| switch (err) {
+        Store.Error.ObjectIdMismatch => return Error.ProtocolError,
+        else => return err,
+    };
     filled.objects += 1;
     filled.bytes += raw.len;
+    return raw;
 }
+
+const WantBatch = struct {
+    conn: *Conn,
+    dst: *Store,
+    filled: *Filled,
+    ids: [want_batch_size]Oid = undefined,
+    len: usize = 0,
+
+    fn add(self: *WantBatch, o: Oid) !void {
+        if (self.dst.has(o)) return;
+        for (self.ids[0..self.len]) |queued| {
+            if (o.eql(queued)) return;
+        }
+        self.ids[self.len] = o;
+        self.len += 1;
+        if (self.len == self.ids.len) try self.flush();
+    }
+
+    fn flush(self: *WantBatch) !void {
+        const ids = self.ids[0..self.len];
+        for (ids) |o| try self.conn.requestWant(o);
+        if (ids.len != 0) try self.conn.writer().flush();
+        for (ids) |o| {
+            if (try receiveWant(self.conn, self.dst, o, self.filled)) |raw| self.dst.alloc.free(raw);
+        }
+        self.len = 0;
+    }
+};
 
 pub fn fetchObjectsTcp(dst: *Store, host: []const u8, port: u16, ids: []const Oid) !Filled {
     const c = try Conn.openHost(dst.io, dst.alloc, host, port);
     defer c.destroy();
     var filled: Filled = .{};
-    for (ids) |o| try wantInto(c, dst, o, &filled);
+    var batch: WantBatch = .{ .conn = c, .dst = dst, .filled = &filled };
+    for (ids) |o| try batch.add(o);
+    try batch.flush();
     return filled;
 }
 
@@ -333,20 +401,87 @@ pub fn headTcp(io: std.Io, alloc: std.mem.Allocator, host: []const u8, port: u16
     return c.head(alloc) catch null;
 }
 
+pub const ThinCloneSource = struct {
+    alloc: std.mem.Allocator,
+    host: []const u8,
+    port: u16,
+    connection: ?*Conn = null,
+    head: ?[]u8 = null,
+
+    pub fn connect(io: std.Io, alloc: std.mem.Allocator, host: []const u8, port: u16) !ThinCloneSource {
+        const c = try Conn.openHost(io, alloc, host, port);
+        var source: ThinCloneSource = .{ .alloc = alloc, .host = host, .port = port };
+        source.head = c.head(alloc) catch {
+            c.destroy();
+            return source;
+        };
+        source.connection = c;
+        return source;
+    }
+
+    pub fn deinit(self: *ThinCloneSource) void {
+        if (self.connection) |c| c.destroy();
+        if (self.head) |branch_name| self.alloc.free(branch_name);
+    }
+
+    pub fn branch(self: *const ThinCloneSource) []const u8 {
+        return self.head orelse "main";
+    }
+
+    pub fn fetch(self: *ThinCloneSource, dst: *Store) !Oid {
+        const selected = self.branch();
+        if (self.connection) |c| {
+            self.connection = null;
+            const tip = c.beginThinFetch(selected) catch |err| {
+                c.destroy();
+                return switch (err) {
+                    error.EndOfStream, error.ReadFailed, error.WriteFailed => fetchThinTcp(dst, self.host, self.port, selected),
+                    else => err,
+                };
+            };
+            defer c.destroy();
+            return fetchThinConnected(dst, c, selected, tip);
+        }
+        return fetchThinTcp(dst, self.host, self.port, selected);
+    }
+};
+
 pub fn fetchThinTcp(dst: *Store, host: []const u8, port: u16, branch: []const u8) !Oid {
     const c = try Conn.openHost(dst.io, dst.alloc, host, port);
     defer c.destroy();
+    return fetchThinConnected(dst, c, branch, try c.beginThinFetch(branch));
+}
+
+const SeenObjectIds = std.AutoHashMap([Oid.len]u8, void);
+
+fn fetchThinTrees(batch: *WantBatch, seen: *SeenObjectIds, trees: []const Oid) !void {
+    for (trees) |id| try batch.add(id);
+    try batch.flush();
+
+    const dst = batch.dst;
+    for (trees) |id| {
+        const tree = dst.readTree(id) catch continue;
+        defer object.freeTree(dst.alloc, tree);
+        for (tree.entries) |e| {
+            if ((try seen.getOrPut(e.blob.bytes)).found_existing) continue;
+            try batch.add(e.blob);
+        }
+    }
+    try batch.flush();
+}
+
+fn fetchThinConnected(dst: *Store, c: *Conn, branch: []const u8, tip: Oid) !Oid {
     const alloc = dst.alloc;
     var filled: Filled = .{};
+    var batch: WantBatch = .{ .conn = c, .dst = dst, .filled = &filled };
 
-    const tip = try c.ref(branch);
-    var seen = std.AutoHashMap([Oid.len]u8, void).init(alloc);
+    var seen = SeenObjectIds.init(alloc);
     defer seen.deinit();
     var stack: std.ArrayList(Oid) = .empty;
     defer stack.deinit(alloc);
     try stack.append(alloc, tip);
 
-    const others = c.refs(alloc) catch try alloc.alloc(RefTip, 0);
+    const others = c.readRefs(alloc) catch try alloc.alloc(RefTip, 0);
     defer {
         freeRefTips(alloc, others);
         alloc.free(others);
@@ -357,34 +492,38 @@ pub fn fetchThinTcp(dst: *Store, host: []const u8, port: u16, branch: []const u8
     }
 
     var head_tree: ?Oid = null;
+    var trees: [want_batch_size]Oid = undefined;
+    var tree_count: usize = 0;
     while (stack.pop()) |o| {
         if (o.isZero()) continue;
         if ((try seen.getOrPut(o.bytes)).found_existing) continue;
-        try wantInto(c, dst, o, &filled);
-        const change = dst.readChange(o) catch continue;
+        const change = (try fetchChange(c, dst, o, &filled)) orelse continue;
         defer object.freeChange(alloc, change);
         for (change.parents) |p| try stack.append(alloc, p);
         if (head_tree == null and o.eql(tip)) head_tree = change.tree;
         if ((try seen.getOrPut(change.tree.bytes)).found_existing) continue;
-        try wantInto(c, dst, change.tree, &filled);
-        const tree = dst.readTree(change.tree) catch continue;
-        defer object.freeTree(alloc, tree);
-        for (tree.entries) |e| {
-            if ((try seen.getOrPut(e.blob.bytes)).found_existing) continue;
-            try wantInto(c, dst, e.blob, &filled);
+        trees[tree_count] = change.tree;
+        tree_count += 1;
+        if (tree_count == trees.len) {
+            try fetchThinTrees(&batch, &seen, &trees);
+            tree_count = 0;
         }
     }
+    try fetchThinTrees(&batch, &seen, trees[0..tree_count]);
 
     if (head_tree) |t| {
+        seen.clearRetainingCapacity();
         const tree = try dst.readTree(t);
         defer object.freeTree(alloc, tree);
         for (tree.entries) |e| {
+            if ((try seen.getOrPut(e.blob.bytes)).found_existing) continue;
             const raw = dst.readRawLocal(e.blob) catch continue;
             defer alloc.free(raw);
             const blob = object.Blob.decode(alloc, raw) catch continue;
             defer alloc.free(blob.chunks);
-            for (blob.chunks) |ch| try wantInto(c, dst, ch, &filled);
+            for (blob.chunks) |ch| try batch.add(ch);
         }
+        try batch.flush();
     }
 
     for (others) |r| {
@@ -619,6 +758,58 @@ test "reference tcp transport symbols" {
 
 fn tcpServerThread(st: *Store, port: u16) void {
     serve(st, port) catch {};
+}
+
+test "TCP object batches handle missing and duplicate replies across batches" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp_a = testing.tmpDir(.{});
+    defer tmp_a.cleanup();
+    var tmp_b = testing.tmpDir(.{});
+    defer tmp_b.cleanup();
+    var src = try Store.init(io, alloc, tmp_a.dir);
+    defer src.deinit();
+    var dst = try Store.init(io, alloc, tmp_b.dir);
+    defer dst.deinit();
+
+    const large = try alloc.alloc(u8, 512 * 1024);
+    defer alloc.free(large);
+    @memset(large, 'x');
+    var ids: [want_batch_size + 1]Oid = undefined;
+    ids[0] = try src.writeRaw(large);
+    for (ids[1..], 1..) |*id, i| id.* = try src.writeRaw(&.{@intCast(i)});
+    const addr: net.IpAddress = .{ .ip4 = net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const c = try Conn.openHost(io, alloc, "127.0.0.1", listener.socket.address.getPort());
+    const stream = listener.accept(io) catch |err| {
+        c.destroy();
+        return err;
+    };
+    defer stream.close(io);
+    const thread = std.Thread.spawn(.{}, serveConn, .{ &src, stream }) catch |err| {
+        c.destroy();
+        return err;
+    };
+    defer {
+        c.destroy();
+        thread.join();
+    }
+
+    var filled: Filled = .{};
+    var batch: WantBatch = .{ .conn = c, .dst = &dst, .filled = &filled };
+    try batch.add(Oid.zero());
+    try batch.add(ids[0]);
+    for (ids) |id| try batch.add(id);
+    try batch.flush();
+    try testing.expectEqual(@as(usize, ids.len), filled.objects);
+    try testing.expectEqual(@as(u64, large.len + ids.len - 1), filled.bytes);
+    for (ids, 0..) |id, i| {
+        const raw = try dst.readRawLocal(id);
+        defer alloc.free(raw);
+        const expected: []const u8 = if (i == 0) large else &.{@intCast(i)};
+        try testing.expectEqualSlices(u8, expected, raw);
+    }
 }
 
 test "TCP sparse roundtrip (live socket)" {

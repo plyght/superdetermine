@@ -330,6 +330,7 @@ fn applyDelta(
         for (out.items) |e| alloc.free(e.path);
         out.deinit(alloc);
     }
+    try out.ensureTotalCapacity(alloc, base.len + d.upserted.len);
 
     var removed_idx: usize = 0;
     var up_idx: usize = 0;
@@ -369,7 +370,7 @@ fn applyDelta(
         const src = if (take_upsert) d.upserted[up_idx] else base[i];
         if (take_upsert) up_idx += 1 else i += 1;
 
-        try out.append(alloc, .{
+        out.appendAssumeCapacity(.{
             .mode = src.mode,
             .path = try alloc.dupe(u8, src.path),
             .blob = src.blob,
@@ -434,6 +435,49 @@ fn decodeDeltaBody(alloc: std.mem.Allocator, raw: []const u8) !Delta {
     return .{ .base = base, .removed = removed, .upserted = upserted };
 }
 
+fn combineDeltas(alloc: std.mem.Allocator, chain: []const []u8) !Delta {
+    var edits = std.StringHashMap(?object.TreeEntry).init(alloc);
+    defer edits.deinit();
+    var base: Oid = undefined;
+    for (chain) |raw| {
+        const d = try decodeDeltaBody(alloc, raw);
+        defer alloc.free(d.removed);
+        defer alloc.free(d.upserted);
+        base = d.base;
+        for (d.upserted) |entry| {
+            const edit = try edits.getOrPut(entry.path);
+            if (!edit.found_existing) edit.value_ptr.* = entry;
+        }
+        for (d.removed) |path| {
+            const edit = try edits.getOrPut(path);
+            if (!edit.found_existing) edit.value_ptr.* = null;
+        }
+    }
+
+    var removed: std.ArrayList([]const u8) = .empty;
+    errdefer removed.deinit(alloc);
+    var upserted: std.ArrayList(object.TreeEntry) = .empty;
+    errdefer upserted.deinit(alloc);
+    var it = edits.iterator();
+    while (it.next()) |edit| {
+        if (edit.value_ptr.*) |entry| {
+            try upserted.append(alloc, entry);
+        } else {
+            try removed.append(alloc, edit.key_ptr.*);
+        }
+    }
+    std.mem.sort([]const u8, removed.items, {}, pathLessThan);
+    std.mem.sort(object.TreeEntry, upserted.items, {}, object.Tree.lessThan);
+
+    const removed_paths = try removed.toOwnedSlice(alloc);
+    errdefer alloc.free(removed_paths);
+    return .{ .base = base, .removed = removed_paths, .upserted = try upserted.toOwnedSlice(alloc) };
+}
+
+fn pathLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
 /// Reconstruct the full sorted entry list for a moment, then verify it against
 /// the recorded full-tree Oid. Free with `workspace.freeTreeEntries`.
 pub fn entriesOf(store: *Store, m: Moment) ![]object.TreeEntry {
@@ -458,6 +502,7 @@ pub fn entriesOf(store: *Store, m: Moment) ![]object.TreeEntry {
                 break;
             },
             .delta => |d| {
+                errdefer alloc.free(d.raw);
                 try chain.append(alloc, d.raw);
                 cursor = d.base;
             },
@@ -466,10 +511,11 @@ pub fn entriesOf(store: *Store, m: Moment) ![]object.TreeEntry {
     }
     errdefer workspace.freeTreeEntries(alloc, entries);
 
-    var i = chain.items.len;
-    while (i > 0) {
-        i -= 1;
-        const d = try decodeDeltaBody(alloc, chain.items[i]);
+    if (chain.items.len != 0) {
+        const d = if (chain.items.len == 1)
+            try decodeDeltaBody(alloc, chain.items[0])
+        else
+            try combineDeltas(alloc, chain.items);
         defer {
             alloc.free(d.removed);
             alloc.free(d.upserted);
@@ -483,7 +529,6 @@ pub fn entriesOf(store: *Store, m: Moment) ![]object.TreeEntry {
     const enc = try object.Tree.encode(.{ .entries = entries }, alloc);
     defer alloc.free(enc);
     if (!Oid.ofBytes(enc).eql(m.full_tree)) {
-        workspace.freeTreeEntries(alloc, entries);
         return Error.MomentCorrupt;
     }
 
@@ -538,8 +583,12 @@ fn parseLine(alloc: std.mem.Allocator, line: []const u8) !Moment {
 /// fatal, so one corrupt append cannot make the whole history unreadable.
 /// Free with `freeMoments`.
 pub fn readAll(store: *Store, alloc: std.mem.Allocator) ![]Moment {
-    const data = try applog.readAll(store, alloc, log_path);
-    defer alloc.free(data);
+    const io = store.io;
+    const file = store.root.openFile(io, log_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer file.close(io);
 
     var list: std.ArrayList(Moment) = .empty;
     errdefer {
@@ -547,10 +596,25 @@ pub fn readAll(store: *Store, alloc: std.mem.Allocator) ![]Moment {
         list.deinit(alloc);
     }
 
-    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, data, "\n"), '\n');
-    while (it.next()) |line| {
-        if (line.len == 0) continue;
+    var buffer: [32 * 1024]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    var long_line = std.Io.Writer.Allocating.init(alloc);
+    defer long_line.deinit();
+    while (true) {
+        const line = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+            error.ReadFailed => return reader.err orelse err,
+            error.StreamTooLong => block: {
+                long_line.clearRetainingCapacity();
+                _ = reader.interface.streamDelimiterEnding(&long_line.writer, '\n') catch |stream_err| switch (stream_err) {
+                    error.ReadFailed => return reader.err orelse stream_err,
+                    error.WriteFailed => return error.OutOfMemory,
+                };
+                if (reader.interface.bufferedLen() != 0) reader.interface.toss(1);
+                break :block long_line.written();
+            },
+        } orelse break;
         const m = parseLine(alloc, line) catch continue;
+        errdefer alloc.free(m.branch);
         try list.append(alloc, m);
     }
     return list.toOwnedSlice(alloc);
@@ -560,6 +624,36 @@ pub fn readAll(store: *Store, alloc: std.mem.Allocator) ![]Moment {
 /// Caller frees `.branch`.
 pub fn last(store: *Store, alloc: std.mem.Allocator) !?Moment {
     return (try logHead(store, alloc)).prev;
+}
+
+pub fn readRecent(store: *Store, alloc: std.mem.Allocator, out: []Moment, comptime coverage: enum { tail, requested }) ![]Moment {
+    const io = store.io;
+    const f = store.root.openFile(io, log_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return out[0..0],
+        else => return err,
+    };
+    defer f.close(io);
+    const end = try f.length(io);
+    var buffer: [4096]u8 = undefined;
+    const byte_count: usize = @intCast(@min(end, buffer.len));
+    const start = end - byte_count;
+    const bytes = buffer[0..byte_count];
+    if (try f.readPositionalAll(io, bytes, start) != byte_count) return error.IncompleteMomentRead;
+    const first = if (start == 0) 0 else (std.mem.findScalar(u8, bytes, '\n') orelse return error.IncompleteMomentRead) + 1;
+
+    var lines = std.mem.splitBackwardsScalar(u8, bytes[first..], '\n');
+    var used: usize = 0;
+    errdefer for (out[0..used]) |m| alloc.free(m.branch);
+    while (lines.next()) |line| {
+        if (used == out.len) break;
+        out[used] = parseLine(alloc, line) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        used += 1;
+    }
+    if (coverage == .requested and start != 0 and used != out.len) return error.IncompleteMomentRead;
+    return out[0..used];
 }
 
 pub fn count(store: *Store, alloc: std.mem.Allocator) !usize {
@@ -735,7 +829,11 @@ pub fn capture(
 
     const entries = try workspace.captureEntries(store, work_dir);
     defer workspace.freeTreeEntries(alloc, entries);
+    return captureFromEntries(store, entries, cause, set);
+}
 
+pub fn captureFromEntries(store: *Store, entries: []const object.TreeEntry, cause: Cause, set: Settings) !CaptureResult {
+    const alloc = store.alloc;
     const enc = try object.Tree.encode(.{ .entries = entries }, alloc);
     defer alloc.free(enc);
     const full_tree = Oid.ofBytes(enc);
@@ -1234,7 +1332,7 @@ test "a corrupted representation is a hard error, not a partial recovery" {
     // Point the moment at a representation that decodes but describes a
     // different tree; the full-tree hash must catch it.
     var fake = first.captured;
-    fake.repr = try store.writeRaw("not a tree at all");
+    fake.repr = try store.writeTree(.{ .entries = &.{} });
     try testing.expectError(Error.MomentCorrupt, entriesOf(&store, fake));
 }
 
@@ -1421,6 +1519,12 @@ test "a deleted tail sidecar rebuilds from the log" {
 
     // The user is allowed to delete a cache.
     store.root.deleteFile(io, tail_path) catch {};
+    var recent_buffer: [2]Moment = undefined;
+    const recent = try readRecent(&store, alloc, &recent_buffer, .requested);
+    defer for (recent) |m| alloc.free(m.branch);
+    try testing.expectEqual(@as(usize, 2), recent.len);
+    try testing.expectEqualDeep(warm.prev.?, recent[0]);
+    try testing.expectError(error.FileNotFound, store.root.access(io, tail_path, .{}));
     const latest = (try last(&store, alloc)).?;
     defer alloc.free(latest.branch);
     try testing.expectEqualDeep(warm.prev.?, latest);

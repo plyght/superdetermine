@@ -17,6 +17,7 @@ fn appendFile(
     cache: ?*const idx.Index,
     fresh: ?*idx.Index,
     entries: *std.ArrayList(object.TreeEntry),
+    comptime persist: bool,
 ) !void {
     const io = store.io;
     const alloc = store.alloc;
@@ -29,9 +30,7 @@ fn appendFile(
         }
     };
     if (blob == null) {
-        const data = try work_dir.readFileAlloc(io, rel_path, alloc, .unlimited);
-        defer alloc.free(data);
-        blob = try store.writeFileContent(data);
+        blob = try store.fileContentFromPath(work_dir, rel_path, if (st) |s| s.size else 0, persist);
     }
     if (fresh) |f| if (st) |s| try f.put(rel_path, s, blob.?);
     const exec = if (st) |s| (s.permissions.toMode() & 0o111) != 0 else false;
@@ -50,9 +49,11 @@ fn scan(
     cache: ?*const idx.Index,
     fresh: ?*idx.Index,
     plan: *const keyring.Plan,
+    comptime persist: bool,
 ) ![]object.TreeEntry {
     const io = store.io;
     const alloc = store.alloc;
+    const contentOid = if (persist) Store.writeFileContent else Store.hashFileContent;
 
     var ignores = try ignore.IgnoreList.loadMerged(alloc, work_dir, io);
     defer ignores.deinit();
@@ -76,14 +77,14 @@ fn scan(
             .file => {
                 if (plan.isSource(entry.path)) continue;
                 if (ignores.isIgnored(entry.path, false)) continue;
-                try appendFile(store, work_dir, entry.path, cache, fresh, &entries);
+                try appendFile(store, work_dir, entry.path, cache, fresh, &entries, persist);
             },
             .sym_link => {
                 if (plan.isSource(entry.path)) continue;
                 if (ignores.isIgnored(entry.path, false)) continue;
                 var buf: [4096]u8 = undefined;
                 const n = work_dir.readLink(io, entry.path, &buf) catch continue;
-                const blob = try store.writeFileContent(buf[0..n]);
+                const blob = try contentOid(store, buf[0..n]);
                 const path = try alloc.dupe(u8, entry.path);
                 errdefer alloc.free(path);
                 try entries.append(alloc, .{
@@ -97,7 +98,7 @@ fn scan(
     }
 
     for (plan.sealed) |form| {
-        const blob = try store.writeFileContent(form.text);
+        const blob = try contentOid(store, form.text);
         const path = try alloc.dupe(u8, form.path);
         errdefer alloc.free(path);
         try entries.append(alloc, .{
@@ -131,39 +132,38 @@ fn freeEntries(alloc: std.mem.Allocator, entries: []object.TreeEntry) void {
 /// creating a change (moment capture) use this instead of `snapshot`.
 /// Free with `freeTreeEntries`.
 pub fn captureEntries(store: *Store, work_dir: std.Io.Dir) ![]object.TreeEntry {
-    const alloc = store.alloc;
-
-    var cache = try idx.Index.load(store, alloc);
-    defer cache.deinit();
-    var fresh = idx.Index.empty(alloc);
+    var fresh = idx.Index.empty(store.alloc);
     defer fresh.deinit();
+    return (try captureWithIndex(store, work_dir, &fresh)).entries;
+}
+
+fn captureWithIndex(store: *Store, work_dir: std.Io.Dir, fresh: *idx.Index) !struct { entries: []object.TreeEntry, saved: bool } {
+    var cache = try idx.Index.load(store, store.alloc);
+    defer cache.deinit();
 
     var plan = try keyring.prepare(store, work_dir);
     defer plan.deinit();
 
-    const entries = try scan(store, work_dir, &cache, &fresh, &plan);
-    fresh.save(store) catch {};
-    return entries;
+    const entries = try scan(store, work_dir, &cache, fresh, &plan, true);
+    const saved = if (fresh.saveIfChanged(store, &cache)) true else |_| false;
+    return .{ .entries = entries, .saved = saved };
 }
 
 pub fn freeTreeEntries(alloc: std.mem.Allocator, entries: []object.TreeEntry) void {
     freeEntries(alloc, entries);
 }
 
+pub fn captureScratchEntries(store: *Store, work_dir: std.Io.Dir) ![]object.TreeEntry {
+    var plan = try keyring.prepare(store, work_dir);
+    defer plan.deinit();
+    return scan(store, work_dir, null, null, &plan, false);
+}
+
 pub fn snapshot(store: *Store, work_dir: std.Io.Dir, author: []const u8, message: []const u8, timestamp: i64) !Oid {
     const alloc = store.alloc;
 
-    var cache = try idx.Index.load(store, alloc);
-    defer cache.deinit();
-    var fresh = idx.Index.empty(alloc);
-    defer fresh.deinit();
-
-    var plan = try keyring.prepare(store, work_dir);
-    defer plan.deinit();
-
-    const entries = try scan(store, work_dir, &cache, &fresh, &plan);
+    const entries = try captureEntries(store, work_dir);
     defer freeEntries(alloc, entries);
-    fresh.save(store) catch {};
 
     const tree_oid = try store.writeTree(.{ .entries = entries });
 
@@ -201,26 +201,77 @@ pub fn snapshot(store: *Store, work_dir: std.Io.Dir, author: []const u8, message
 
 pub const ChangeKind = enum { added, modified, deleted };
 
+pub const ContentChanges = struct {
+    before: []const object.TreeEntry,
+    after: []const object.TreeEntry,
+
+    pub const Change = struct {
+        entry: object.TreeEntry,
+        kind: ChangeKind,
+    };
+
+    pub fn next(self: *ContentChanges) ?Change {
+        while (self.before.len != 0 and self.after.len != 0) {
+            const before = self.before[0];
+            const after = self.after[0];
+            switch (std.mem.order(u8, before.path, after.path)) {
+                .lt => return self.remove(),
+                .gt => return self.add(),
+                .eq => {
+                    self.before = self.before[1..];
+                    self.after = self.after[1..];
+                    if (!before.blob.eql(after.blob)) return .{ .entry = after, .kind = .modified };
+                },
+            }
+        }
+        if (self.before.len != 0) return self.remove();
+        if (self.after.len != 0) return self.add();
+        return null;
+    }
+
+    fn remove(self: *ContentChanges) Change {
+        const entry = self.before[0];
+        self.before = self.before[1..];
+        return .{ .entry = entry, .kind = .deleted };
+    }
+
+    fn add(self: *ContentChanges) Change {
+        const entry = self.after[0];
+        self.after = self.after[1..];
+        return .{ .entry = entry, .kind = .added };
+    }
+};
+
 pub const StatusEntry = struct {
     path: []const u8,
     kind: ChangeKind,
 };
 
+pub const StatusSnapshot = struct {
+    tree: ?object.Tree = null,
+    index: ?idx.Index = null,
+
+    pub fn deinit(self: *StatusSnapshot, alloc: std.mem.Allocator) void {
+        if (self.tree) |tree| object.freeTree(alloc, tree);
+        if (self.index) |*cache| cache.deinit();
+    }
+};
+
 pub fn status(store: *Store, work_dir: std.Io.Dir, alloc: std.mem.Allocator) ![]StatusEntry {
-    var cache = try idx.Index.load(store, store.alloc);
-    defer cache.deinit();
-    var fresh = idx.Index.empty(store.alloc);
-    defer fresh.deinit();
+    return statusWithSnapshot(store, work_dir, alloc, null);
+}
 
-    var plan = try keyring.prepare(store, work_dir);
-    defer plan.deinit();
-
-    const work_entries = try scan(store, work_dir, &cache, &fresh, &plan);
+pub fn statusWithSnapshot(store: *Store, work_dir: std.Io.Dir, alloc: std.mem.Allocator, snapshot_out: ?*StatusSnapshot) ![]StatusEntry {
+    var saved_index: ?idx.Index = null;
+    defer if (saved_index) |*cache| cache.deinit();
+    const work_entries = if (snapshot_out != null) capture_now: {
+        var fresh = idx.Index.empty(store.alloc);
+        errdefer fresh.deinit();
+        const captured = try captureWithIndex(store, work_dir, &fresh);
+        if (captured.saved) saved_index = fresh else fresh.deinit();
+        break :capture_now captured.entries;
+    } else try captureEntries(store, work_dir);
     defer freeEntries(store.alloc, work_entries);
-    fresh.save(store) catch {};
-
-    var head_map = std.StringHashMap(Oid).init(alloc);
-    defer head_map.deinit();
 
     var head_tree: ?object.Tree = null;
     defer if (head_tree) |t| object.freeTree(store.alloc, t);
@@ -230,14 +281,9 @@ pub fn status(store: *Store, work_dir: std.Io.Dir, alloc: std.mem.Allocator) ![]
     if (store.refExists(branch)) {
         const change = try store.readChange(try store.readRef(branch));
         defer object.freeChange(store.alloc, change);
-        const t = try store.readTree(change.tree);
-        head_tree = t;
-        for (t.entries) |e| try head_map.put(e.path, e.blob);
+        head_tree = try store.readTree(change.tree);
     }
-
-    var work_map = std.StringHashMap(Oid).init(alloc);
-    defer work_map.deinit();
-    for (work_entries) |e| try work_map.put(e.path, e.blob);
+    const head_entries = if (head_tree) |t| t.entries else &.{};
 
     var results: std.ArrayList(StatusEntry) = .empty;
     errdefer {
@@ -245,25 +291,65 @@ pub fn status(store: *Store, work_dir: std.Io.Dir, alloc: std.mem.Allocator) ![]
         results.deinit(alloc);
     }
 
+    if (orderedPaths(head_entries) and orderedPaths(work_entries)) {
+        var changes: ContentChanges = .{ .before = head_entries, .after = work_entries };
+        var deleted: std.ArrayList([]const u8) = .empty;
+        defer deleted.deinit(alloc);
+        while (changes.next()) |change| {
+            if (change.kind == .deleted) {
+                try deleted.append(alloc, change.entry.path);
+            } else {
+                try appendStatus(alloc, &results, change.entry.path, change.kind);
+            }
+        }
+        for (deleted.items) |path| try appendStatus(alloc, &results, path, .deleted);
+    } else {
+        try statusByPath(alloc, &results, head_entries, work_entries);
+    }
+
+    const rows = try results.toOwnedSlice(alloc);
+    if (snapshot_out) |out| {
+        out.* = .{ .tree = head_tree, .index = saved_index };
+        head_tree = null;
+        saved_index = null;
+    }
+    return rows;
+}
+
+fn orderedPaths(entries: []const object.TreeEntry) bool {
+    if (entries.len < 2) return true;
+    for (entries[0 .. entries.len - 1], entries[1..]) |a, b| {
+        if (!object.Tree.lessThan({}, a, b)) return false;
+    }
+    return true;
+}
+
+fn appendStatus(alloc: std.mem.Allocator, results: *std.ArrayList(StatusEntry), path: []const u8, kind: ChangeKind) !void {
+    const owned = try alloc.dupe(u8, path);
+    errdefer alloc.free(owned);
+    try results.append(alloc, .{ .path = owned, .kind = kind });
+}
+
+fn statusByPath(alloc: std.mem.Allocator, results: *std.ArrayList(StatusEntry), head_entries: []const object.TreeEntry, work_entries: []const object.TreeEntry) !void {
+    var head_map = std.StringHashMap(Oid).init(alloc);
+    defer head_map.deinit();
+    for (head_entries) |e| try head_map.put(e.path, e.blob);
+
+    var work_map = std.StringHashMap(Oid).init(alloc);
+    defer work_map.deinit();
+    for (work_entries) |e| try work_map.put(e.path, e.blob);
+
     for (work_entries) |e| {
         if (head_map.get(e.path)) |head_blob| {
-            if (!head_blob.eql(e.blob)) {
-                try results.append(alloc, .{ .path = try alloc.dupe(u8, e.path), .kind = .modified });
-            }
+            if (!head_blob.eql(e.blob)) try appendStatus(alloc, results, e.path, .modified);
         } else {
-            try results.append(alloc, .{ .path = try alloc.dupe(u8, e.path), .kind = .added });
+            try appendStatus(alloc, results, e.path, .added);
         }
     }
 
-    if (head_tree) |t| {
-        for (t.entries) |e| {
-            if (!work_map.contains(e.path)) {
-                try results.append(alloc, .{ .path = try alloc.dupe(u8, e.path), .kind = .deleted });
-            }
-        }
+    for (head_entries) |e| {
+        if (!work_map.contains(e.path)) try appendStatus(alloc, results, e.path, .deleted);
     }
-
-    return results.toOwnedSlice(alloc);
 }
 
 pub fn materialize(store: *Store, tree_oid: Oid, dest_dir: std.Io.Dir) !void {
@@ -293,16 +379,22 @@ pub fn checkout(store: *Store, dest_dir: std.Io.Dir, from_tree: ?Oid, to_tree: O
 
     var want = std.StringHashMap(void).init(alloc);
     defer want.deinit();
-    for (target.entries) |e| try want.put(e.path, {});
 
-    if (previous) |p| for (p.entries) |e| {
-        if (want.contains(e.path)) continue;
-        if (e.mode == .sealed) continue;
-        dest_dir.deleteFile(io, e.path) catch {};
-    };
+    if (previous) |p| {
+        try want.ensureTotalCapacity(@intCast(target.entries.len));
+        for (target.entries) |e| want.putAssumeCapacity(e.path, {});
+        for (p.entries) |e| {
+            if (want.contains(e.path)) continue;
+            if (e.mode == .sealed) continue;
+            dest_dir.deleteFile(io, e.path) catch {};
+        }
+    }
 
     var key: ?seal.RepoKey = null;
     var key_loaded = false;
+    var last_dir: ?[]const u8 = null;
+    var cached: ?struct { blob: Oid, data: []u8 } = null;
+    defer if (cached) |entry| alloc.free(entry.data);
     for (target.entries) |e| {
         if (e.mode == .sealed) {
             if (!key_loaded) {
@@ -310,15 +402,29 @@ pub fn checkout(store: *Store, dest_dir: std.Io.Dir, from_tree: ?Oid, to_tree: O
                 key = keyring.currentKey(store, dest_dir) catch null;
             }
             const k = key orelse continue;
+            if (cached) |entry| alloc.free(entry.data);
+            cached = null;
             try writeUnsealed(store, dest_dir, e, k);
             continue;
         }
-        if (std.fs.path.dirnamePosix(e.path)) |dir| {
-            try dest_dir.createDirPath(io, dir);
+        const parent = std.fs.path.dirnamePosix(e.path);
+        if (parent) |dir| {
+            if (last_dir == null or !std.mem.eql(u8, last_dir.?, dir)) {
+                try dest_dir.createDirPath(io, dir);
+                last_dir = dir;
+            }
         }
-        const data = try store.readFileContent(e.blob);
-        defer alloc.free(data);
-        try dest_dir.writeFile(io, .{ .sub_path = e.path, .data = data });
+        if (cached == null or !cached.?.blob.eql(e.blob)) {
+            if (cached) |entry| alloc.free(entry.data);
+            cached = null;
+            cached = .{ .blob = e.blob, .data = try store.readFileContent(e.blob) };
+        }
+        const file: std.Io.Dir.WriteFileOptions = .{ .sub_path = e.path, .data = cached.?.data };
+        dest_dir.writeFile(io, file) catch |err| {
+            if (err != error.FileNotFound or parent == null) return err;
+            try dest_dir.createDirPath(io, parent.?);
+            try dest_dir.writeFile(io, file);
+        };
     }
 
     if (previous) |p| for (p.entries) |e| {
@@ -432,6 +538,20 @@ test "snapshot, status, materialize" {
         try testing.expectEqual(ChangeKind.modified, st[0].kind);
     }
 
+    try work.deleteFile(io, "a.txt");
+    try work.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "changed" });
+    try work.writeFile(io, .{ .sub_path = "z.txt", .data = "added" });
+    const mixed = try status(&store, work, alloc);
+    defer {
+        for (mixed) |e| alloc.free(e.path);
+        alloc.free(mixed);
+    }
+    try testing.expectEqualDeep(&[_]StatusEntry{
+        .{ .path = "sub/b.txt", .kind = .modified },
+        .{ .path = "z.txt", .kind = .added },
+        .{ .path = "a.txt", .kind = .deleted },
+    }, mixed);
+
     const change = try store.readChange(change_oid);
     defer object.freeChange(alloc, change);
 
@@ -447,6 +567,41 @@ test "snapshot, status, materialize" {
     const b = try out.readFileAlloc(io, "sub/b.txt", alloc, .unlimited);
     defer alloc.free(b);
     try testing.expectEqualStrings("world", b);
+}
+
+test "unchanged captures do not rewrite the stat index and edits still refresh it" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tracked", .data = "old" });
+    const initial = try captureEntries(&store, tmp.dir);
+    defer freeEntries(alloc, initial);
+    const index_stat = try store.root.statFile(io, "index", .{});
+
+    const unchanged = try captureEntries(&store, tmp.dir);
+    defer freeEntries(alloc, unchanged);
+    try testing.expectEqual(index_stat.inode, (try store.root.statFile(io, "index", .{})).inode);
+    try testing.expect(initial[0].blob.eql(unchanged[0].blob));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tracked", .data = "new contents" });
+    const changed = try captureEntries(&store, tmp.dir);
+    defer freeEntries(alloc, changed);
+    var edited_index = try idx.Index.load(&store, alloc);
+    defer edited_index.deinit();
+    const updated = edited_index.lookup("tracked", try tmp.dir.statFile(io, "tracked", .{})).?;
+    try testing.expect(changed[0].blob.eql(updated));
+    try testing.expect(!updated.eql(initial[0].blob));
+
+    try tmp.dir.deleteFile(io, "tracked");
+    const deleted = try captureEntries(&store, tmp.dir);
+    defer freeEntries(alloc, deleted);
+    var final_index = try idx.Index.load(&store, alloc);
+    defer final_index.deinit();
+    try testing.expectEqual(@as(usize, 0), final_index.map.count());
 }
 
 test "ignored files are excluded from status and snapshot" {

@@ -169,10 +169,50 @@ pub fn fetch(allocator: std.mem.Allocator, io: std.Io, remote: []const u8, branc
     return apricot.git_forge.fetch(allocator, session.smart(allocator, remote), branch);
 }
 
-fn fetchDefaultWithSession(allocator: std.mem.Allocator, remote: []const u8, session: *Session) !Fetched {
-    const branch = try apricot.git_forge.defaultBranch(allocator, session.smart(allocator, remote));
+const CloneDiscovery = struct {
+    const Transport = apricot.git_transport;
+    const Advertisement = struct {
+        url: []u8,
+        response: Transport.HttpResponse,
+    };
+
+    allocator: std.mem.Allocator,
+    upstream: Transport.Http,
+    advertisement: ?Advertisement = null,
+
+    fn clear(self: *CloneDiscovery) void {
+        if (self.advertisement) |available| self.allocator.free(available.url);
+        self.advertisement = null;
+    }
+
+    fn request(context: *anyopaque, value: Transport.HttpRequest) !Transport.HttpResponse {
+        const self: *CloneDiscovery = @ptrCast(@alignCast(context));
+        if (self.advertisement) |available| {
+            const reuse = value.method == .get and
+                std.mem.eql(u8, available.url, value.url) and
+                available.response.body.len <= value.max_response_bytes;
+            self.clear();
+            if (reuse) return available.response;
+        }
+
+        const response = try self.upstream.request(value);
+        if (value.method == .get and response.status == 200) {
+            if (self.allocator.dupe(u8, value.url)) |url| {
+                self.advertisement = .{ .url = url, .response = response };
+            } else |_| {}
+        }
+        return response;
+    }
+};
+
+fn fetchDefaultWithTransport(allocator: std.mem.Allocator, upstream: apricot.git_transport.SmartHttp) !Fetched {
+    var discovery = CloneDiscovery{ .allocator = allocator, .upstream = upstream.http };
+    defer discovery.clear();
+    var smart = upstream;
+    smart.http = .{ .context = &discovery, .request_fn = CloneDiscovery.request };
+    const branch = try apricot.git_forge.defaultBranch(allocator, smart);
     defer allocator.free(branch);
-    return apricot.git_forge.fetch(allocator, session.smart(allocator, remote), branch);
+    return apricot.git_forge.fetch(allocator, smart, branch);
 }
 
 pub fn fetchDefault(allocator: std.mem.Allocator, io: std.Io, remote: []const u8) !Fetched {
@@ -183,14 +223,14 @@ pub fn fetchDefault(allocator: std.mem.Allocator, io: std.Io, remote: []const u8
     // challenge or the concealed 404 that GitHub uses for private repositories.
     var anonymous = Session.init(allocator, io, remote, .anonymous);
     defer anonymous.deinit();
-    return fetchDefaultWithSession(allocator, remote, &anonymous) catch |err| {
+    return fetchDefaultWithTransport(allocator, anonymous.smart(allocator, remote)) catch |err| {
         // GitHub conceals private repositories as 404, so a configured retry is
         // also required for RepositoryNotFound. A real missing repository costs
         // one credential lookup because those cases are indistinguishable.
         if (err != error.AuthenticationRequired and err != error.RepositoryNotFound) return err;
         var authenticated = Session.init(allocator, io, remote, .configured);
         defer authenticated.deinit();
-        return fetchDefaultWithSession(allocator, remote, &authenticated);
+        return fetchDefaultWithTransport(allocator, authenticated.smart(allocator, remote));
     };
 }
 
@@ -200,7 +240,9 @@ pub fn restore(
     destination: []const u8,
     fetched: Fetched,
 ) !void {
-    try apricot.sdt_codec.restore(allocator, io, destination, fetched.carrier_bytes, fetched.carrier_root);
+    var decoded = try decodeSdtCarrier(allocator, fetched);
+    defer decoded.deinit(allocator);
+    try apricot.sdt_adapter.restoreRepository(allocator, io, destination, decoded.manifest.objects[0].bytes);
 }
 
 const fetched_file = "apricot-fetched";
@@ -316,25 +358,7 @@ pub fn fetchInto(
         .fetched => |f| f,
     };
 
-    const stamp = std.Io.Clock.real.now(io).nanoseconds;
-    const temporary_name = try std.fmt.allocPrint(allocator, ".sdt/apricot-fetch-{d}", .{stamp});
-    defer allocator.free(temporary_name);
-    const current_path = try std.process.currentPathAlloc(io, allocator);
-    defer allocator.free(current_path);
-    const temporary_path = try std.fs.path.resolve(allocator, &.{ current_path, temporary_name });
-    defer allocator.free(temporary_path);
-    defer std.Io.Dir.cwd().deleteTree(io, temporary_path) catch {};
-    try restore(allocator, io, temporary_path, fetched);
-    const source_store = try std.fs.path.join(allocator, &.{ temporary_path, ".sdt" });
-    defer allocator.free(source_store);
-    var source_directory = try std.Io.Dir.openDirAbsolute(io, temporary_path, .{});
-    defer source_directory.close(io);
-    var restored_store = try Store.open(io, allocator, source_directory);
-    defer restored_store.deinit();
-    const head_branch = try restored_store.headBranch();
-    defer allocator.free(head_branch);
-    const native_branch = if (restored_store.refExists(branch)) branch else head_branch;
-    const tip = try net.fetchSparse(destination, source_store, native_branch, "");
+    const tip = try importCarrierSnapshot(allocator, fetched, branch, destination);
     try destination.updateRef(destination_ref, tip);
     remember(destination, allocator, &key, fetched.carrier_commit, tip) catch {};
     holdCarrier(destination.root, io, &key, fetched.carrier_bytes) catch {};
@@ -356,39 +380,210 @@ pub fn fetchObjects(
 ) !Filled {
     const fetched = try fetchDefault(allocator, io, remote);
     defer fetched.deinit(allocator);
+    return selectObjects(allocator, fetched, into, ids, held);
+}
 
-    const stamp = std.Io.Clock.real.now(io).nanoseconds;
-    const temporary_name = try std.fmt.allocPrint(allocator, ".sdt-carrier-{d}", .{stamp});
-    defer allocator.free(temporary_name);
-    const current_path = try std.process.currentPathAlloc(io, allocator);
-    defer allocator.free(current_path);
-    const temporary_path = try std.fs.path.resolve(allocator, &.{ current_path, temporary_name });
-    defer allocator.free(temporary_path);
-    defer std.Io.Dir.cwd().deleteTree(io, temporary_path) catch {};
-    try restore(allocator, io, temporary_path, fetched);
-    var source_directory = try std.Io.Dir.openDirAbsolute(io, temporary_path, .{});
-    defer source_directory.close(io);
-    var restored_store = try Store.open(io, allocator, source_directory);
-    defer restored_store.deinit();
+fn archivePathOrder(path: []const u8, entry: apricot.sdt_adapter.Entry) std.math.Order {
+    return std.mem.order(u8, path, entry.path);
+}
+
+fn archiveEntry(archive: apricot.sdt_adapter.Archive, path: []const u8) ?apricot.sdt_adapter.Entry {
+    const index = std.sort.binarySearch(apricot.sdt_adapter.Entry, archive.entries, path, archivePathOrder) orelse return null;
+    return archive.entries[index];
+}
+
+fn archiveFile(archive: apricot.sdt_adapter.Archive, path: []const u8) ?[]const u8 {
+    const entry = archiveEntry(archive, path) orelse return null;
+    return if (entry.kind == .file) entry.data else null;
+}
+
+fn archiveObject(archive: apricot.sdt_adapter.Archive, o: Oid) ?[]const u8 {
+    var hex_buf: [Oid.len * 2]u8 = undefined;
+    const hex = o.toHex(&hex_buf);
+    var path_buf: [store.dir_name.len + "/objects//".len + Oid.len * 2]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, store.dir_name ++ "/objects/{s}/{s}", .{ hex[0..2], hex[2..] }) catch unreachable;
+    return archiveFile(archive, path);
+}
+
+const ArchiveSource = struct {
+    alloc: std.mem.Allocator,
+    archive: apricot.sdt_adapter.Archive,
+    destination: *Store,
+
+    fn refData(self: ArchiveSource, branch: []const u8) !?[]const u8 {
+        var path_buf: [store.dir_name.len + 1 + 256]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, store.dir_name ++ "/refs/heads/{s}", .{branch});
+        return archiveFile(self.archive, path);
+    }
+
+    pub fn readRef(self: ArchiveSource, branch: []const u8) !Oid {
+        return Store.parseRef((try self.refData(branch)) orelse return Store.Error.RefNotFound);
+    }
+
+    pub fn readRaw(self: ArchiveSource, o: Oid) ![]u8 {
+        return self.destination.decodeStoredRaw(archiveObject(self.archive, o) orelse return Store.Error.ObjectNotFound);
+    }
+};
+
+fn importCarrierSnapshot(allocator: std.mem.Allocator, fetched: Fetched, branch: []const u8, destination: *Store) !Oid {
+    const archive = try decodeSdtArchive(allocator, fetched);
+    defer archive.deinit(allocator);
+    const source = ArchiveSource{ .alloc = destination.alloc, .archive = archive, .destination = destination };
+    const head = archiveFile(archive, store.dir_name ++ "/HEAD") orelse return Store.Error.RefNotFound;
+    const head_branch = try Store.parseHeadBranch(head);
+    const native_branch = if ((source.refData(branch) catch null) != null) branch else head_branch;
+    return net.transfer(source, destination, native_branch, "");
+}
+
+fn decodeSdtCarrier(allocator: std.mem.Allocator, fetched: Fetched) !apricot.carrier.OwnedManifest {
+    if (!fetched.carrier_root.eql(apricot.carrier.computeRoot(fetched.carrier_bytes))) return error.RootMismatch;
+    var decoded = try apricot.carrier.decode(allocator, fetched.carrier_bytes, .{});
+    errdefer decoded.deinit(allocator);
+    if (!std.mem.eql(u8, decoded.manifest.vcs, "superdetermine")) return error.WrongVcs;
+    if (decoded.manifest.objects.len != 1) return error.InvalidSuperdetermineCarrier;
+    if (!std.mem.eql(u8, decoded.manifest.objects[0].object_type, "application/vnd.apricot.superdetermine-archive-v1")) return error.InvalidSuperdetermineCarrier;
+    return decoded;
+}
+
+fn decodeSdtArchive(allocator: std.mem.Allocator, fetched: Fetched) !apricot.sdt_adapter.Archive {
+    var decoded = try decodeSdtCarrier(allocator, fetched);
+    defer decoded.deinit(allocator);
+    const archive = try apricot.sdt_adapter.decodeArchive(allocator, decoded.manifest.objects[0].bytes);
+    errdefer archive.deinit(allocator);
+    const metadata = archiveEntry(archive, store.dir_name) orelse return Store.Error.NotARepo;
+    if (metadata.kind != .directory) return Store.Error.NotARepo;
+    return archive;
+}
+
+fn selectObjects(allocator: std.mem.Allocator, fetched: Fetched, into: ?*Store, ids: []const Oid, held: ?[]bool) !Filled {
+    const archive = try decodeSdtArchive(allocator, fetched);
+    defer archive.deinit(allocator);
 
     var out: Filled = .{};
     for (ids, 0..) |o, i| {
-        const has = restored_store.has(o);
-        if (held) |h| h[i] = has;
-        if (!has) continue;
+        const object_data = archiveObject(archive, o);
+        if (held) |h| h[i] = object_data != null;
+        const stored = object_data orelse continue;
         const dst = into orelse continue;
         if (dst.has(o)) continue;
-        const raw = try restored_store.readRawLocal(o);
-        defer allocator.free(raw);
-        _ = try dst.writeRaw(raw);
+        out.bytes += try dst.importStoredRaw(stored);
         out.objects += 1;
-        out.bytes += raw.len;
     }
     return out;
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "carrier object selection reports held ids and imports packed bytes" {
+    const workspace = @import("workspace.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var src_dir = std.testing.tmpDir(.{});
+    defer src_dir.cleanup();
+    var dst_dir = std.testing.tmpDir(.{});
+    defer dst_dir.cleanup();
+    var src = try Store.init(io, alloc, src_dir.dir);
+    defer src.deinit();
+    var dst = try Store.init(io, alloc, dst_dir.dir);
+    defer dst.deinit();
+
+    const entries = try workspace.captureEntries(&src, src_dir.dir);
+    defer workspace.freeTreeEntries(alloc, entries);
+    try std.testing.expectEqual(@as(usize, 0), entries.len);
+
+    const data = "compressible object\n" ** 512;
+    const id = try src.writeRaw(data);
+    try src_dir.dir.writeFile(io, .{ .sub_path = "tracked.txt", .data = data });
+    const tip = try workspace.snapshot(&src, src_dir.dir, "Author <a@b>", "fixture", 1);
+    const path = try src_dir.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(path);
+    var captured = try apricot.sdt_codec.capture(alloc, io, path, "fixture");
+    defer captured.deinit(alloc);
+    const fetched: Fetched = .{
+        .commit = .{ .bytes = @splat(0) },
+        .carrier_commit = .{ .bytes = @splat(0) },
+        .carrier_root = captured.encoded.root,
+        .carrier_bytes = captured.encoded.bytes,
+    };
+    var mismatched = fetched;
+    mismatched.carrier_root.bytes[0] ^= 1;
+    try std.testing.expectError(error.RootMismatch, restore(alloc, io, path, mismatched));
+
+    const ids = [_]Oid{ id, Oid.zero(), id };
+    var held: [ids.len]bool = undefined;
+    _ = try selectObjects(alloc, fetched, null, &ids, &held);
+    try std.testing.expectEqualSlices(bool, &.{ true, false, true }, &held);
+    const filled = try selectObjects(alloc, fetched, &dst, &ids, null);
+    try std.testing.expectEqual(@as(usize, 1), filled.objects);
+    try std.testing.expectEqual(@as(u64, data.len), filled.bytes);
+    const raw = try dst.readRawLocal(id);
+    defer alloc.free(raw);
+    try std.testing.expectEqualStrings(data, raw);
+
+    try std.testing.expect(tip.eql(try importCarrierSnapshot(alloc, fetched, "missing-branch", &dst)));
+    try std.testing.expect(tip.eql(try dst.readRef("main")));
+    const native_object = @import("object.zig");
+    const change = try dst.readChange(tip);
+    defer native_object.freeChange(alloc, change);
+    const tree = try dst.readTree(change.tree);
+    defer native_object.freeTree(alloc, tree);
+    try std.testing.expectEqual(@as(usize, 1), tree.entries.len);
+    try std.testing.expectEqualStrings("tracked.txt", tree.entries[0].path);
+    const restored = try dst.readFileContent(tree.entries[0].blob);
+    defer alloc.free(restored);
+    try std.testing.expectEqualStrings(data, restored);
+}
+
+test "clone resolves the default branch and carrier from one advertisement" {
+    const transport = apricot.git_transport;
+    const alloc = std.testing.allocator;
+    const Forge = struct {
+        body: []const u8,
+        discoveries: usize = 0,
+        downloads: usize = 0,
+
+        fn request(context: *anyopaque, value: transport.HttpRequest) !transport.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (value.method == .post) {
+                self.downloads += 1;
+                try std.testing.expectEqualStrings("http://forge.test/example.git/git-upload-pack", value.url);
+                try std.testing.expect(std.mem.indexOf(u8, value.body, "want 0123456789abcdef0123456789abcdef01234567") != null);
+                return .{ .status = 503, .content_type = "text/plain", .body = "retry later" };
+            }
+            self.discoveries += 1;
+            try std.testing.expectEqualStrings("http://forge.test/example.git/info/refs?service=git-upload-pack", value.url);
+            return .{ .status = 200, .content_type = "application/x-git-upload-pack-advertisement", .body = self.body };
+        }
+    };
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    try transport.appendPkt(&body, alloc, "# service=git-upload-pack\n", .{});
+    try transport.appendFlush(&body, alloc);
+    const sha = "1234567890abcdef1234567890abcdef12345678";
+    try transport.appendPkt(&body, alloc, sha ++ " HEAD\x00symref=HEAD:refs/heads/feature/default\n", .{});
+    try transport.appendPkt(&body, alloc, sha ++ " refs/heads/feature/default\n", .{});
+    try transport.appendFlush(&body, alloc);
+
+    var forge = Forge{ .body = body.items };
+    const smart: transport.SmartHttp = .{
+        .allocator = alloc,
+        .http = .{ .context = &forge, .request_fn = Forge.request },
+        .base_url = "http://forge.test/example.git",
+    };
+    try std.testing.expectError(error.MissingCarrierRef, fetchDefaultWithTransport(alloc, smart));
+    try std.testing.expectEqual(@as(usize, 1), forge.discoveries);
+    try std.testing.expectEqual(@as(usize, 0), forge.downloads);
+
+    body.shrinkRetainingCapacity(body.items.len - 4);
+    try transport.appendPkt(&body, alloc, "0123456789abcdef0123456789abcdef01234567 refs/apricot/carriers/feature/default\n", .{});
+    try transport.appendFlush(&body, alloc);
+    forge.body = body.items;
+    try std.testing.expectError(error.ServerError, fetchDefaultWithTransport(alloc, smart));
+    try std.testing.expectEqual(@as(usize, 2), forge.discoveries);
+    try std.testing.expectEqual(@as(usize, 1), forge.downloads);
+}
 
 test "a sealed entry rides the carrier and never the projection" {
     const io = std.testing.io;
@@ -444,7 +639,12 @@ test "a sealed entry rides the carrier and never the projection" {
     try tmp.dir.createDirPath(io, "clone");
     const clone_path = try tmp.dir.realPathFileAlloc(io, "clone", alloc);
     defer alloc.free(clone_path);
-    try apricot.sdt_codec.restore(alloc, io, clone_path, captured.encoded.bytes, captured.encoded.root);
+    try restore(alloc, io, clone_path, .{
+        .commit = .{ .bytes = @splat(0) },
+        .carrier_commit = .{ .bytes = @splat(0) },
+        .carrier_root = captured.encoded.root,
+        .carrier_bytes = captured.encoded.bytes,
+    });
 
     var clone = try tmp.dir.openDir(io, "clone", .{ .iterate = true });
     defer clone.close(io);

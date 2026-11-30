@@ -93,18 +93,9 @@ pub fn currentInputs(ctx: Context) !checks.InputSet {
 ///
 /// This is the whole reason the digest is itemized: "your key changed" is not
 /// something anyone can act on, and "bun.lock changed" is.
-pub fn missReason(
-    ctx: Context,
-    tree: Oid,
-    tier: verdict.Tier,
-    current: checks.InputSet,
-) !?[]u8 {
+pub fn missReason(ctx: Context, previous: Oid, current: checks.InputSet) !?[]u8 {
     const alloc = ctx.alloc;
-    var ix = try verdict.Index.load(ctx.store, alloc);
-    defer ix.deinit();
-
-    const prior = ix.get(keyFor(ctx, tree, tier)) orelse return null;
-    const before = checks.loadInputs(ctx.store, prior.inputs) catch return null;
+    const before = checks.loadInputs(ctx.store, previous) catch return null;
     defer before.deinit(alloc);
 
     const path = current.firstDifference(before) orelse return null;
@@ -283,9 +274,7 @@ fn gradeStateWithHistory(ctx: Context, m: Moment, tier: verdict.Tier, history: ?
 
     // The nearest already-graded predecessor, which is what both the read-set
     // shortcut and the warrant's span are measured against.
-    const owned_history = if (history == null) try moment.readAll(ctx.store, alloc) else null;
-    defer if (owned_history) |all| moment.freeMoments(alloc, all);
-    const prev = try nearestGraded(ctx, m, key, history orelse owned_history.?);
+    const prev = try nearestGraded(ctx, m, key, history);
     defer if (prev) |p| workspace.freeTreeEntries(alloc, p.entries);
 
     var span = if (prev) |p|
@@ -475,12 +464,31 @@ const Graded = struct {
 
 /// The most recent moment strictly before `m` that already has a verdict at
 /// this tier. Null when `m` is the first graded state on this branch.
-fn nearestGraded(ctx: Context, m: Moment, key: verdict.Key, all: []const Moment) !?Graded {
-    var ix = try verdict.Index.load(ctx.store, ctx.alloc);
+fn nearestGraded(ctx: Context, m: Moment, key: verdict.Key, history: ?[]const Moment) !?Graded {
+    if (history == null) {
+        var buffer: [4]Moment = undefined;
+        const recent = moment.readRecent(ctx.store, ctx.alloc, &buffer, .tail) catch &.{};
+        defer for (recent) |candidate| ctx.alloc.free(candidate.branch);
+        for (recent) |candidate| {
+            if (candidate.ms >= m.ms) continue;
+            if (recentGrade(ctx, candidate, key)) |graded| return graded;
+            break;
+        }
+    }
+
+    const owned_history = if (history == null) try moment.readAll(ctx.store, ctx.alloc) else null;
+    defer if (owned_history) |list| moment.freeMoments(ctx.alloc, list);
+    const all = history orelse owned_history.?;
+    var i = all.len;
+    while (i > 0 and all[i - 1].ms >= m.ms) i -= 1;
+    if (i == 0) return null;
+
+    if (recentGrade(ctx, all[i - 1], key)) |graded| return graded;
+
+    var ix = try verdict.Index.loadForMoments(ctx.store, ctx.alloc, key.tier, key.command, all[0..i]);
     defer ix.deinit();
 
     var prior_key = key;
-    var i = all.len;
     while (i > 0) {
         i -= 1;
         if (all[i].ms >= m.ms) continue;
@@ -490,6 +498,14 @@ fn nearestGraded(ctx: Context, m: Moment, key: verdict.Key, all: []const Moment)
         return .{ .entries = entries, .verdict = v };
     }
     return null;
+}
+
+fn recentGrade(ctx: Context, m: Moment, key: verdict.Key) ?Graded {
+    var prior_key = key;
+    prior_key.tree = m.full_tree;
+    const v = (verdict.lookupRecentHistorical(ctx.store, prior_key) catch null) orelse return null;
+    const entries = moment.entriesOf(ctx.store, m) catch return null;
+    return .{ .entries = entries, .verdict = v };
 }
 
 /// Would the check have failed on the previous tree? Build old code plus the new
@@ -1276,7 +1292,7 @@ test "a declared input changing forces a re-run, and the miss names the file" {
 
     const current = try currentInputs(ctx);
     defer current.deinit(alloc);
-    const why = (try missReason(ctx, m.full_tree, .full, current)).?;
+    const why = (try missReason(ctx, first.inputs, current)).?;
     defer alloc.free(why);
     try testing.expectEqualStrings("bun.lock", why);
 
@@ -1288,7 +1304,7 @@ test "a declared input changing forces a re-run, and the miss names the file" {
     // Nothing moved this time, so there is nothing to name.
     const settled = try currentInputs(ctx);
     defer settled.deinit(alloc);
-    try testing.expect((try missReason(ctx, m.full_tree, .full, settled)) == null);
+    try testing.expect((try missReason(ctx, third.inputs, settled)) == null);
 }
 
 test "an input outside the repo re-grades the same tree" {

@@ -47,43 +47,37 @@ pub fn preview(
 ) !Preview {
     const current = try workspace.captureEntries(store, work_dir);
     defer workspace.freeTreeEntries(alloc, current);
+    return previewEntries(alloc, current, target, paths);
+}
 
+fn previewEntries(
+    alloc: std.mem.Allocator,
+    current: []const object.TreeEntry,
+    target: []const object.TreeEntry,
+    paths: ?[]const []const u8,
+) !Preview {
     var out: std.ArrayList(Change) = .empty;
     errdefer {
         for (out.items) |c| alloc.free(c.path);
         out.deinit(alloc);
     }
 
-    var have = std.StringHashMap(Oid).init(alloc);
-    defer have.deinit();
-    for (current) |e| try have.put(e.path, e.blob);
-
-    var want = std.StringHashMap(Oid).init(alloc);
-    defer want.deinit();
-    for (target) |e| try want.put(e.path, e.blob);
-
-    for (target) |e| {
-        if (!selected(paths, e.path)) continue;
-        if (have.get(e.path)) |cur| {
-            if (cur.eql(e.blob)) continue;
-            try out.append(alloc, .{ .path = try alloc.dupe(u8, e.path), .kind = .restored });
-        } else {
-            try out.append(alloc, .{ .path = try alloc.dupe(u8, e.path), .kind = .added });
-        }
-    }
-    for (current) |e| {
-        if (!selected(paths, e.path)) continue;
-        if (want.contains(e.path)) continue;
-        try out.append(alloc, .{ .path = try alloc.dupe(u8, e.path), .kind = .removed });
+    var changes: workspace.ContentChanges = .{ .before = current, .after = target };
+    while (changes.next()) |change| {
+        if (!selected(paths, change.entry.path)) continue;
+        const path = try alloc.dupe(u8, change.entry.path);
+        errdefer alloc.free(path);
+        try out.append(alloc, .{
+            .path = path,
+            .kind = switch (change.kind) {
+                .added => .added,
+                .modified => .restored,
+                .deleted => .removed,
+            },
+        });
     }
 
-    const slice = try out.toOwnedSlice(alloc);
-    std.mem.sort(Change, slice, {}, lessThan);
-    return .{ .changes = slice };
-}
-
-fn lessThan(_: void, a: Change, b: Change) bool {
-    return std.mem.lessThan(u8, a.path, b.path);
+    return .{ .changes = try out.toOwnedSlice(alloc) };
 }
 
 fn selected(paths: ?[]const []const u8, path: []const u8) bool {
@@ -117,26 +111,27 @@ pub fn apply(
 ) !Applied {
     const alloc = store.alloc;
 
-    // Capture what we are about to leave, so it never stops being addressable.
-    const cap = try moment.capture(store, work_dir, .rewind, mset);
-    if (cap == .captured) alloc.free(cap.captured.branch);
-
     const current = try workspace.captureEntries(store, work_dir);
     defer workspace.freeTreeEntries(alloc, current);
+
+    // Capture what we are about to leave, so it never stops being addressable.
+    const cap = try moment.captureFromEntries(store, current, .rewind, mset);
+    if (cap == .captured) alloc.free(cap.captured.branch);
 
     // Both trees are written as real objects so the op-log record is
     // self-sufficient: undoing a rewind must not depend on reconstructing a
     // delta chain that retention may later trim.
     const left = try store.writeTree(.{ .entries = current });
 
-    const pv = try preview(store, alloc, work_dir, target, paths);
-    defer pv.deinit(alloc);
-
-    if (paths) |_| {
-        try applyPartial(store, work_dir, target, paths.?);
-    } else {
-        try checks.reconcile(store, work_dir, target);
-    }
+    const changed = if (paths) |selection| count: {
+        var changes: workspace.ContentChanges = .{ .before = current, .after = target };
+        var n: usize = 0;
+        while (changes.next()) |change| {
+            if (selected(selection, change.entry.path)) n += 1;
+        }
+        try applyPartial(store, work_dir, target, selection);
+        break :count n;
+    } else try checks.reconcileFromEntries(store, work_dir, current, target);
 
     const to = try store.writeTree(.{ .entries = target });
 
@@ -150,7 +145,7 @@ pub fn apply(
         .timestamp = @intCast(@divTrunc(std.Io.Clock.now(.real, store.io).nanoseconds, std.time.ns_per_s)),
     });
 
-    return .{ .left = left, .to = to, .changed = pv.changes.len };
+    return .{ .left = left, .to = to, .changed = changed };
 }
 
 fn applyPartial(
@@ -291,22 +286,32 @@ test "a dry run reports what would change and changes nothing" {
     defer f.deinit();
 
     try f.work.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
+    try f.work.writeFile(io, .{ .sub_path = "add.txt", .data = "restore me" });
     const first = try moment.capture(&f.store, f.work, .poll, test_mset);
     alloc.free(first.captured.branch);
 
     try f.work.writeFile(io, .{ .sub_path = "a.txt", .data = "two" });
+    try f.work.deleteFile(io, "add.txt");
+    try f.work.writeFile(io, .{ .sub_path = "remove.txt", .data = "keep for now" });
 
     const target = try moment.entriesOf(&f.store, first.captured);
     defer workspace.freeTreeEntries(alloc, target);
 
     const pv = try preview(&f.store, alloc, f.work, target, null);
     defer pv.deinit(alloc);
-    try testing.expectEqual(@as(usize, 1), pv.changes.len);
+    try testing.expectEqual(@as(usize, 3), pv.changes.len);
     try testing.expectEqualStrings("a.txt", pv.changes[0].path);
+    try testing.expect(pv.changes[0].kind == .restored);
+    try testing.expectEqualStrings("add.txt", pv.changes[1].path);
+    try testing.expect(pv.changes[1].kind == .added);
+    try testing.expectEqualStrings("remove.txt", pv.changes[2].path);
+    try testing.expect(pv.changes[2].kind == .removed);
 
     const unchanged = try f.work.readFileAlloc(io, "a.txt", alloc, .unlimited);
     defer alloc.free(unchanged);
     try testing.expectEqualStrings("two", unchanged);
+    try testing.expectError(error.FileNotFound, f.work.access(io, "add.txt", .{}));
+    try f.work.access(io, "remove.txt", .{});
 }
 
 test "a path-scoped rewind touches only the paths named" {

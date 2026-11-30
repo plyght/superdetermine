@@ -210,12 +210,9 @@ fn fromLocal(st: *Store, path: []const u8, ids: []const Oid, filled: *Filled, la
     var objects: usize = 0;
     var bytes: u64 = 0;
     for (ids) |o| {
-        if (st.has(o) or !src.has(o)) continue;
-        const raw = src.readRawLocal(o) catch continue;
-        defer st.alloc.free(raw);
-        _ = st.writeRaw(raw) catch continue;
+        const len = (st.copyRawLocal(&src, o) catch continue) orelse continue;
         objects += 1;
-        bytes += raw.len;
+        bytes += len;
     }
     filled.credit(label, objects, bytes);
 }
@@ -435,8 +432,11 @@ pub fn ensureEntries(st: *Store, entries: []const object.TreeEntry) !void {
     var want: std.ArrayList(Oid) = .empty;
     defer want.deinit(alloc);
     var path: ?[]const u8 = null;
+    var manifests = OidSet.init(alloc);
+    defer manifests.deinit();
 
     for (entries) |e| {
+        if ((try manifests.getOrPut(e.blob.bytes)).found_existing) continue;
         if (st.has(e.blob)) continue;
         try want.append(alloc, e.blob);
         if (path == null) path = e.path;
@@ -448,6 +448,7 @@ pub fn ensureEntries(st: *Store, entries: []const object.TreeEntry) !void {
     var seen = OidSet.init(alloc);
     defer seen.deinit();
     for (entries) |e| {
+        if (!manifests.remove(e.blob.bytes)) continue;
         const raw = st.readRawLocal(e.blob) catch continue;
         defer alloc.free(raw);
         const blob = object.Blob.decode(alloc, raw) catch continue;
@@ -551,7 +552,10 @@ pub fn headChunks(st: *Store, alloc: std.mem.Allocator) !OidSet {
     defer alloc.free(raw);
     const tree = object.Tree.decode(alloc, raw) catch return set;
     defer object.freeTree(alloc, tree);
+    var manifests = OidSet.init(alloc);
+    defer manifests.deinit();
     for (tree.entries) |e| {
+        if ((try manifests.getOrPut(e.blob.bytes)).found_existing) continue;
         const braw = st.readRawLocal(e.blob) catch continue;
         defer alloc.free(braw);
         const blob = object.Blob.decode(alloc, braw) catch continue;
@@ -713,63 +717,50 @@ fn skippedName(name: []const u8) bool {
 pub fn copyRepo(from: *Store, to: *Store, thin: bool) !Filled {
     const io = from.io;
     const alloc = from.alloc;
-    var filled: Filled = .{};
 
     var src = try from.root.openDir(io, ".", .{ .iterate = true });
     defer src.close(io);
-    var walker = try src.walk(alloc);
+    var walker = try src.walkSelectively(alloc);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         const top = if (std.mem.indexOfScalar(u8, entry.path, '/')) |c| entry.path[0..c] else entry.path;
         if (skippedName(top)) continue;
         switch (entry.kind) {
-            .directory => try to.root.createDirPath(io, entry.path),
-            .file => {
-                if (std.fs.path.dirnamePosix(entry.path)) |d| try to.root.createDirPath(io, d);
-                _ = try src.updateFile(io, entry.path, to.root, entry.path, .{});
+            .directory => {
+                try to.root.createDirPath(io, entry.path);
+                try walker.enter(io, entry);
             },
+            .file => _ = try entry.dir.updateFile(io, entry.basename, to.root, entry.path, .{}),
             else => {},
         }
     }
 
-    var keep = try headChunks(from, alloc);
-    defer keep.deinit();
-
-    if (thin) {
-        var marked = try gc.mark(from, alloc, true);
-        defer marked.deinit();
+    const ids = if (thin) blk: {
+        var keep = try headChunks(from, alloc);
+        defer keep.deinit();
         var chunks = OidSet.init(alloc);
         defer chunks.deinit();
-        var it = marked.keyIterator();
-        while (it.next()) |k| {
-            const raw = from.readRawLocal(.{ .bytes = k.* }) catch continue;
-            defer alloc.free(raw);
-            if (raw.len == 0 or raw[0] != @intFromEnum(object.Kind.blob)) continue;
-            const blob = object.Blob.decode(alloc, raw) catch continue;
-            defer alloc.free(blob.chunks);
-            for (blob.chunks) |c| try chunks.put(c.bytes, {});
-        }
+        var marked = try gc.markWithChunks(from, alloc, &chunks);
+        defer marked.deinit();
+        var retained: std.ArrayList(Oid) = .empty;
+        errdefer retained.deinit(alloc);
         var mit = marked.keyIterator();
         while (mit.next()) |k| {
             if (chunks.contains(k.*) and !keep.contains(k.*)) continue;
-            try copyOne(from, to, .{ .bytes = k.* }, &filled);
+            try retained.append(alloc, .{ .bytes = k.* });
         }
-    } else {
-        const ids = try sync.objectIds(from, alloc);
-        defer alloc.free(ids);
-        for (ids) |o| try copyOne(from, to, o, &filled);
-    }
+        std.mem.sort(Oid, retained.items, {}, shardLessThan);
+        break :blk try retained.toOwnedSlice(alloc);
+    } else try sync.objectIds(from, alloc);
+    defer alloc.free(ids);
+
+    const copied = try to.copyRawLocals(from, ids);
     to.gear = null;
-    return filled;
+    return .{ .objects = copied.objects, .bytes = copied.bytes };
 }
 
-fn copyOne(from: *Store, to: *Store, o: Oid, filled: *Filled) !void {
-    if (to.has(o)) return;
-    const raw = from.readRawLocal(o) catch return;
-    defer from.alloc.free(raw);
-    _ = try to.writeRaw(raw);
-    filled.objects += 1;
-    filled.bytes += raw.len;
+fn shardLessThan(_: void, a: Oid, b: Oid) bool {
+    return a.bytes[0] < b.bytes[0];
 }
 
 const testing = std.testing;

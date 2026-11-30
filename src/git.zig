@@ -436,14 +436,16 @@ fn lfsSessionFor(store: *Store, repo: ?*c.git_repository, remote_url: ?[]const u
 /// so the operations are incremental and consistent across runs.
 const Gitmap = struct {
     alloc: std.mem.Allocator,
-    git_to_gr: std.StringHashMapUnmanaged(Oid) = .{},
-    gr_to_git: std.StringHashMapUnmanaged(c.git_oid) = .{},
+    git_to_gr: std.AutoHashMapUnmanaged([20]u8, Oid) = .empty,
+    gr_to_git: std.AutoHashMapUnmanaged([Oid.len]u8, c.git_oid) = .empty,
+    updated: bool = false,
 
     fn load(store: *Store) !Gitmap {
         var self = Gitmap{ .alloc = store.alloc };
         const data = store.root.readFileAlloc(store.io, "gitmap", store.alloc, .unlimited) catch
             return self;
         defer store.alloc.free(data);
+        errdefer self.deinit();
         var lines = std.mem.splitScalar(u8, data, '\n');
         while (lines.next()) |line| {
             const t = std.mem.trim(u8, line, " \t\r");
@@ -455,85 +457,124 @@ const Gitmap = struct {
             const gr = Oid.fromHex(rhex) catch continue;
             var goid: c.git_oid = undefined;
             if (c.git_oid_fromstrn(&goid, ghex.ptr, 40) != 0) continue;
-            try self.insertLatest(ghex, goid, gr);
+            try self.insert(goid, gr, true);
         }
+        self.updated = false;
         return self;
     }
 
-    fn insert(self: *Gitmap, git_hex: []const u8, git_oid: c.git_oid, gr: Oid) !void {
-        if (!self.git_to_gr.contains(git_hex)) {
-            const gk = try self.alloc.dupe(u8, git_hex);
-            errdefer self.alloc.free(gk);
-            try self.git_to_gr.put(self.alloc, gk, gr);
+    fn insert(self: *Gitmap, git_oid: c.git_oid, gr: Oid, prefer_git: bool) !void {
+        const git_slot = try self.git_to_gr.getOrPut(self.alloc, git_oid.id[0..20].*);
+        if (!git_slot.found_existing) {
+            git_slot.value_ptr.* = gr;
+            self.updated = true;
         }
-        var rbuf: [64]u8 = undefined;
-        const rhex = gr.toHex(&rbuf);
-        if (!self.gr_to_git.contains(rhex)) {
-            const rk = try self.alloc.dupe(u8, rhex);
-            errdefer self.alloc.free(rk);
-            try self.gr_to_git.put(self.alloc, rk, git_oid);
+        const gr_slot = try self.gr_to_git.getOrPut(self.alloc, gr.bytes);
+        if (!gr_slot.found_existing or (prefer_git and c.git_oid_equal(gr_slot.value_ptr, &git_oid) == 0)) {
+            gr_slot.value_ptr.* = git_oid;
+            self.updated = true;
         }
     }
 
-    fn insertLatest(self: *Gitmap, git_hex: []const u8, git_oid: c.git_oid, gr: Oid) !void {
-        try self.insert(git_hex, git_oid, gr);
-        var rbuf: [64]u8 = undefined;
-        const rhex = gr.toHex(&rbuf);
-        if (self.gr_to_git.getPtr(rhex)) |slot| slot.* = git_oid;
+    fn isCanonical(self: *Gitmap, git_key: [20]u8, gr: Oid) bool {
+        const mapped = self.lookupGit(gr) orelse return false;
+        return std.mem.eql(u8, mapped.id[0..20], &git_key);
     }
 
-    fn isCanonical(self: *Gitmap, git_hex: []const u8, gr: Oid) bool {
-        var rbuf: [64]u8 = undefined;
-        const rhex = gr.toHex(&rbuf);
-        const mapped = self.gr_to_git.get(rhex) orelse return false;
-        const mhex = gitOidHex(&mapped);
-        return std.mem.eql(u8, &mhex, git_hex);
-    }
-
-    fn lookupGr(self: *Gitmap, git_hex: []const u8) ?Oid {
-        return self.git_to_gr.get(git_hex);
+    fn lookupGr(self: *Gitmap, git_oid: *const c.git_oid) ?Oid {
+        return self.git_to_gr.get(git_oid.id[0..20].*);
     }
 
     fn lookupGit(self: *Gitmap, gr: Oid) ?c.git_oid {
-        var rbuf: [64]u8 = undefined;
-        const rhex = gr.toHex(&rbuf);
-        return self.gr_to_git.get(rhex);
+        return self.gr_to_git.get(gr.bytes);
     }
 
     fn save(self: *Gitmap, store: *Store) !void {
-        var buf: std.ArrayList(u8) = .empty;
+        if (!self.updated) return;
+        const line_size = 40 + 1 + 2 * Oid.len + 1;
+        const capacity = std.math.mul(usize, self.git_to_gr.count(), line_size) catch return error.OutOfMemory;
+        var buf = try std.ArrayList(u8).initCapacity(self.alloc, capacity);
         defer buf.deinit(self.alloc);
         var pass: usize = 0;
         while (pass < 2) : (pass += 1) {
             var it = self.git_to_gr.iterator();
             while (it.next()) |kv| {
                 if (self.isCanonical(kv.key_ptr.*, kv.value_ptr.*) != (pass == 1)) continue;
+                const ghex = std.fmt.bytesToHex(kv.key_ptr.*, .lower);
                 var rb: [64]u8 = undefined;
                 const rhex = kv.value_ptr.toHex(&rb);
-                try buf.appendSlice(self.alloc, kv.key_ptr.*);
-                try buf.append(self.alloc, ' ');
-                try buf.appendSlice(self.alloc, rhex);
-                try buf.append(self.alloc, '\n');
+                buf.appendSliceAssumeCapacity(&ghex);
+                buf.appendAssumeCapacity(' ');
+                buf.appendSliceAssumeCapacity(rhex);
+                buf.appendAssumeCapacity('\n');
             }
         }
         try store.writeFileAtomic("gitmap", buf.items);
+        self.updated = false;
     }
 
     fn deinit(self: *Gitmap) void {
-        var it1 = self.git_to_gr.keyIterator();
-        while (it1.next()) |k| self.alloc.free(k.*);
         self.git_to_gr.deinit(self.alloc);
-        var it2 = self.gr_to_git.keyIterator();
-        while (it2.next()) |k| self.alloc.free(k.*);
         self.gr_to_git.deinit(self.alloc);
     }
 };
 
-const BlobMemo = std.AutoHashMapUnmanaged([20]u8, Oid);
+const ImportMemo = std.AutoHashMapUnmanaged([20]u8, Oid);
+
+const SubtreeMemo = struct {
+    const Entry = struct {
+        prefix: []const u8,
+        files: []const object.TreeEntry,
+    };
+
+    paths: ?std.heap.ArenaAllocator = null,
+    entries: std.AutoHashMapUnmanaged([20]u8, Entry) = .empty,
+    remaining: usize = 4 * 1024 * 1024,
+
+    fn deinit(self: *SubtreeMemo, alloc: std.mem.Allocator) void {
+        self.entries.deinit(alloc);
+        if (self.paths) |*arena| arena.deinit();
+    }
+
+    fn get(self: *const SubtreeMemo, key: [20]u8, prefix: []const u8) ?[]const object.TreeEntry {
+        const cached = self.entries.get(key) orelse return null;
+        return if (std.mem.eql(u8, cached.prefix, prefix)) cached.files else null;
+    }
+
+    fn remember(self: *SubtreeMemo, alloc: std.mem.Allocator, key: [20]u8, prefix: []const u8, files: []const object.TreeEntry) !void {
+        if (files.len < 2 or self.entries.contains(key)) return;
+        var size = prefix.len + @sizeOf(Entry) + @sizeOf([20]u8) + files.len * @sizeOf(object.TreeEntry);
+        if (size > self.remaining) return;
+        for (files) |file| {
+            size += file.path.len;
+            if (size > self.remaining) return;
+        }
+
+        if (self.paths == null) self.paths = .init(alloc);
+        const arena = self.paths.?.allocator();
+        const cached = try arena.dupe(object.TreeEntry, files);
+        for (cached) |*file| file.path = try arena.dupe(u8, file.path);
+        const saved_prefix = try arena.dupe(u8, prefix);
+        try self.entries.put(alloc, key, .{ .prefix = saved_prefix, .files = cached });
+        self.remaining -= size;
+    }
+};
 
 const ImportBatch = struct {
-    blobs: BlobMemo = .empty,
+    blobs: ImportMemo = .empty,
+    trees: ImportMemo = .empty,
+    subtrees: SubtreeMemo = .{},
+    paths: ?std.heap.ArenaAllocator = null,
+    entries: std.ArrayList(object.TreeEntry) = .empty,
     deadline: ?std.Io.Timestamp = null,
+
+    fn deinit(self: *ImportBatch, alloc: std.mem.Allocator) void {
+        if (self.paths) |*arena| arena.deinit();
+        self.entries.deinit(alloc);
+        self.subtrees.deinit(alloc);
+        self.trees.deinit(alloc);
+        self.blobs.deinit(alloc);
+    }
 
     fn checkTime(self: *const ImportBatch, io: std.Io) !void {
         if (self.deadline) |deadline| {
@@ -545,41 +586,52 @@ const ImportBatch = struct {
 const WalkCtx = struct {
     store: *Store,
     repo: ?*c.git_repository,
-    alloc: std.mem.Allocator,
+    paths: std.mem.Allocator,
     entries: *std.ArrayList(object.TreeEntry),
     lfs_session: ?*lfs.Session = null,
-    blobs: *BlobMemo,
+    blobs: *ImportMemo,
+    subtrees: *SubtreeMemo,
+    cacheable: bool = true,
 };
 
-fn walkTree(ctx: *WalkCtx, tree: ?*c.git_tree, prefix: []const u8) !void {
+fn walkTree(ctx: *WalkCtx, tree: ?*c.git_tree, prefix: []const u8) !bool {
+    const alloc = ctx.store.alloc;
     const n = c.git_tree_entrycount(tree);
+    var leaf = true;
     var i: usize = 0;
     while (i < n) : (i += 1) {
         const entry = c.git_tree_entry_byindex(tree, i);
         const name = std.mem.span(c.git_tree_entry_name(entry));
         const etype = c.git_tree_entry_type(entry);
 
-        const path = if (prefix.len == 0)
-            try ctx.alloc.dupe(u8, name)
-        else
-            try std.fmt.allocPrint(ctx.alloc, "{s}/{s}", .{ prefix, name });
-        errdefer ctx.alloc.free(path);
+        const separator = @intFromBool(prefix.len != 0);
+        const path = try ctx.paths.alloc(u8, prefix.len + separator + name.len);
+        if (prefix.len != 0) {
+            @memcpy(path[0..prefix.len], prefix);
+            path[prefix.len] = '/';
+        }
+        @memcpy(path[prefix.len + separator ..], name);
 
         if (etype == c.GIT_OBJECT_TREE) {
-            var sub: ?*c.git_tree = null;
-            try check(c.git_tree_lookup(&sub, ctx.repo, c.git_tree_entry_id(entry)));
-            defer c.git_tree_free(sub);
-            try walkTree(ctx, sub, path);
-            ctx.alloc.free(path);
-        } else if (etype == c.GIT_OBJECT_BLOB) {
-            const mode = modeFromGit(c.git_tree_entry_filemode(entry)) orelse {
-                ctx.alloc.free(path);
+            leaf = false;
+            const id = c.git_tree_entry_id(entry);
+            const key = id.*.id[0..20].*;
+            if (ctx.subtrees.get(key, path)) |cached| {
+                try ctx.entries.appendSlice(alloc, cached);
                 continue;
-            };
+            }
+            var sub: ?*c.git_tree = null;
+            try check(c.git_tree_lookup(&sub, ctx.repo, id));
+            defer c.git_tree_free(sub);
+            const start = ctx.entries.items.len;
+            const child_leaf = try walkTree(ctx, sub, path);
+            if (child_leaf and ctx.cacheable) try ctx.subtrees.remember(alloc, key, path, ctx.entries.items[start..]);
+        } else if (etype == c.GIT_OBJECT_BLOB) {
+            const mode = modeFromGit(c.git_tree_entry_filemode(entry)) orelse continue;
             const git_id = c.git_tree_entry_id(entry);
             const key: [20]u8 = git_id.*.id[0..20].*;
             if (ctx.blobs.get(key)) |blob_oid| {
-                try ctx.entries.append(ctx.alloc, .{ .mode = mode, .path = path, .blob = blob_oid });
+                try ctx.entries.append(alloc, .{ .mode = mode, .path = path, .blob = blob_oid });
                 continue;
             }
             var blob: ?*c.git_blob = null;
@@ -598,12 +650,13 @@ fn walkTree(ctx: *WalkCtx, tree: ?*c.git_tree, prefix: []const u8) !void {
             // is stored verbatim, exactly as git would.
             var smudged: ?[]u8 = null;
             var cacheable = true;
-            defer if (smudged) |s| ctx.alloc.free(s);
+            defer if (smudged) |s| alloc.free(s);
             if (ctx.lfs_session) |sess| {
                 if (sess.smudge) {
                     if (lfs.parsePointer(bytes)) |p| {
                         smudged = sess.resolve(p) catch null;
                         cacheable = smudged != null;
+                        if (!cacheable) ctx.cacheable = false;
                     }
                 }
             }
@@ -611,22 +664,59 @@ fn walkTree(ctx: *WalkCtx, tree: ?*c.git_tree, prefix: []const u8) !void {
             const blob_oid = try ctx.store.writeFileContent(content);
             if (cacheable) {
                 if (ctx.blobs.count() >= 16384) ctx.blobs.clearRetainingCapacity();
-                try ctx.blobs.put(ctx.alloc, key, blob_oid);
+                try ctx.blobs.put(alloc, key, blob_oid);
             }
-            try ctx.entries.append(ctx.alloc, .{ .mode = mode, .path = path, .blob = blob_oid });
+            try ctx.entries.append(alloc, .{ .mode = mode, .path = path, .blob = blob_oid });
         } else {
             // skip submodules / gitlinks / anything else
-            ctx.alloc.free(path);
+            continue;
         }
     }
+    return leaf;
+}
+
+fn importCommitTree(store: *Store, repo: ?*c.git_repository, commit: ?*c.git_commit, sess: ?*lfs.Session, batch: *ImportBatch) !Oid {
+    const alloc = store.alloc;
+    const key = c.git_commit_tree_id(commit).*.id[0..20].*;
+    if (batch.trees.get(key)) |tree_oid| return tree_oid;
+
+    var tree: ?*c.git_tree = null;
+    try check(c.git_commit_tree(&tree, commit));
+    defer c.git_tree_free(tree);
+
+    if (batch.paths == null) batch.paths = std.heap.ArenaAllocator.init(alloc);
+    const arena = &batch.paths.?;
+    defer {
+        batch.entries.clearRetainingCapacity();
+        _ = arena.reset(.retain_capacity);
+    }
+    var ctx = WalkCtx{
+        .store = store,
+        .repo = repo,
+        .paths = arena.allocator(),
+        .entries = &batch.entries,
+        .lfs_session = sess,
+        .blobs = &batch.blobs,
+        .subtrees = &batch.subtrees,
+    };
+    _ = try walkTree(&ctx, tree, "");
+    const entries = batch.entries.items;
+    if (!std.sort.isSorted(object.TreeEntry, entries, {}, object.Tree.lessThan)) {
+        std.mem.sort(object.TreeEntry, entries, {}, object.Tree.lessThan);
+    }
+    const tree_oid = try store.writeTree(.{ .entries = entries });
+    if (ctx.cacheable) {
+        if (batch.trees.count() >= 4096) batch.trees.clearRetainingCapacity();
+        try batch.trees.put(alloc, key, tree_oid);
+    }
+    return tree_oid;
 }
 
 /// Import a single git commit (by id) into `store` as a superdetermine change, reusing
 /// the gitmap if already imported. Parents must already be present in `map`
 /// (guaranteed by a topological, oldest-first walk). Returns the gr change Oid.
 fn importCommit(store: *Store, repo: ?*c.git_repository, map: *Gitmap, cid: *const c.git_oid, sess: ?*lfs.Session, batch: *ImportBatch) !Oid {
-    const git_hex = gitOidHex(cid);
-    const mapped = map.git_to_gr.getPtr(&git_hex);
+    const mapped = map.git_to_gr.getPtr(cid.id[0..20].*);
     if (mapped) |existing| {
         if (store.has(existing.*)) return existing.*;
     }
@@ -638,19 +728,7 @@ fn importCommit(store: *Store, repo: ?*c.git_repository, map: *Gitmap, cid: *con
     try check(c.git_commit_lookup(&commit, repo, cid));
     defer c.git_commit_free(commit);
 
-    var tree: ?*c.git_tree = null;
-    try check(c.git_commit_tree(&tree, commit));
-    defer c.git_tree_free(tree);
-
-    var entries: std.ArrayList(object.TreeEntry) = .empty;
-    defer {
-        for (entries.items) |e| alloc.free(e.path);
-        entries.deinit(alloc);
-    }
-    var ctx = WalkCtx{ .store = store, .repo = repo, .alloc = alloc, .entries = &entries, .lfs_session = sess, .blobs = &batch.blobs };
-    try walkTree(&ctx, tree, "");
-    std.mem.sort(object.TreeEntry, entries.items, {}, object.Tree.lessThan);
-    const tree_oid = try store.writeTree(.{ .entries = entries.items });
+    const tree_oid = try importCommitTree(store, repo, commit, sess, batch);
 
     var parents: std.ArrayList(Oid) = .empty;
     defer parents.deinit(alloc);
@@ -658,8 +736,7 @@ fn importCommit(store: *Store, repo: ?*c.git_repository, map: *Gitmap, cid: *con
     var pi: c_uint = 0;
     while (pi < pcount) : (pi += 1) {
         const pid = c.git_commit_parent_id(commit, pi);
-        const phex = gitOidHex(pid);
-        if (map.lookupGr(&phex)) |pgr| try parents.append(alloc, pgr);
+        if (map.lookupGr(pid)) |pgr| try parents.append(alloc, pgr);
     }
 
     const sig = c.git_commit_author(commit);
@@ -688,8 +765,13 @@ fn importCommit(store: *Store, repo: ?*c.git_repository, map: *Gitmap, cid: *con
         .message = message,
     };
     const change_oid = try store.writeChange(change);
-    if (mapped) |slot| slot.* = change_oid;
-    try map.insert(&git_hex, cid.*, change_oid);
+    if (mapped) |slot| {
+        if (!slot.eql(change_oid)) {
+            slot.* = change_oid;
+            map.updated = true;
+        }
+    }
+    try map.insert(cid.*, change_oid, false);
     return change_oid;
 }
 
@@ -758,7 +840,7 @@ pub fn importRefChange(store: *Store, git_repo_path: []const u8, git_ref: ?[]con
     defer map.deinit();
 
     var batch: ImportBatch = .{};
-    defer batch.blobs.deinit(alloc);
+    defer batch.deinit(alloc);
     const tip = try importReachable(store, repo, &map, &head_oid, &.{}, null, &batch);
 
     try map.save(store);
@@ -775,7 +857,6 @@ fn importReachable(
     imported: ?*usize,
     batch: *ImportBatch,
 ) !Oid {
-    const initial_count = map.git_to_gr.count();
     var walk: ?*c.git_revwalk = null;
     try check(c.git_revwalk_new(&walk, repo));
     defer c.git_revwalk_free(walk);
@@ -797,7 +878,7 @@ fn importReachable(
         try check(next);
         const before = map.git_to_gr.count();
         _ = importCommit(store, repo, map, &woid, if (session) |*s| s else null, batch) catch |err| {
-            if (map.git_to_gr.count() != initial_count) try map.save(store);
+            try map.save(store);
             return err;
         };
         if (imported) |n| {
@@ -805,8 +886,7 @@ fn importReachable(
         }
     }
 
-    const hex = gitOidHex(head_oid);
-    const tip = map.lookupGr(&hex) orelse return Oid.zero();
+    const tip = map.lookupGr(head_oid) orelse return Oid.zero();
     return if (store.has(tip)) tip else Oid.zero();
 }
 
@@ -878,17 +958,16 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
 
     // Count the walk up front so the import bar has a real denominator. Only
     // worth the second pass when someone is watching it.
-    var total_commits: ?u64 = null;
-    if (progress != null and ui.isTty()) {
-        var counter: ?*c.git_revwalk = null;
-        if (c.git_revwalk_new(&counter, repo) == 0) {
-            defer c.git_revwalk_free(counter);
-            _ = c.git_revwalk_sorting(counter, c.GIT_SORT_TOPOLOGICAL);
-            pushImportTips(counter, repo);
-            var n: u64 = 0;
-            var coid: c.git_oid = undefined;
-            while (c.git_revwalk_next(&coid, counter) == 0) n += 1;
-            total_commits = n;
+    const show_progress = progress != null and ui.isTty();
+    var commits: std.ArrayList(c.git_oid) = .empty;
+    defer commits.deinit(alloc);
+    if (show_progress) {
+        var cid: c.git_oid = undefined;
+        while (true) {
+            const next = c.git_revwalk_next(&cid, walk);
+            if (next == c.GIT_ITEROVER) break;
+            try check(next);
+            try commits.append(alloc, cid);
         }
     }
 
@@ -900,19 +979,25 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
     };
 
     // Import the whole reachable DAG oldest-first.
-    var woid: c.git_oid = undefined;
-    var imported: u64 = 0;
     errdefer if (progress) |p| p.finish();
     var batch: ImportBatch = .{};
-    defer batch.blobs.deinit(alloc);
-    while (c.git_revwalk_next(&woid, walk) == 0) {
-        _ = try importCommit(store, repo, &map, &woid, if (session) |*s| s else null, &batch);
-        imported += 1;
-        if (progress) |p| p.update(.importing, imported, total_commits);
-    }
-    if (progress) |p| {
-        if (total_commits) |t| p.update(.importing, t, t);
+    defer batch.deinit(alloc);
+    const active_session = if (session) |*s| s else null;
+    if (show_progress) {
+        const p = progress.?;
+        for (commits.items, 1..) |*cid, imported| {
+            _ = try importCommit(store, repo, &map, cid, active_session, &batch);
+            p.update(.importing, imported, commits.items.len);
+        }
         p.finish();
+    } else {
+        var cid: c.git_oid = undefined;
+        while (true) {
+            const next = c.git_revwalk_next(&cid, walk);
+            if (next == c.GIT_ITEROVER) break;
+            try check(next);
+            _ = try importCommit(store, repo, &map, &cid, active_session, &batch);
+        }
     }
 
     // Create sdt branch refs.
@@ -929,8 +1014,10 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
             var obj: ?*c.git_object = null;
             if (c.git_reference_peel(&obj, ref, c.GIT_OBJECT_COMMIT) != 0) continue;
             defer c.git_object_free(obj);
-            const chex = gitOidHex(c.git_object_id(obj));
-            if (map.lookupGr(&chex)) |gr| try store.updateRef(std.mem.span(name_c), gr);
+            const name = std.mem.span(name_c);
+            if (map.lookupGr(c.git_object_id(obj))) |gr| {
+                if (!(store.readRef(name) catch Oid.zero()).eql(gr)) try store.updateRef(name, gr);
+            }
         }
     }
     // Create gr tag refs (lightweight; hex + '\n').
@@ -950,8 +1037,7 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
                 var obj: ?*c.git_object = null;
                 if (c.git_reference_peel(&obj, ref, c.GIT_OBJECT_COMMIT) != 0) continue;
                 defer c.git_object_free(obj);
-                const chex = gitOidHex(c.git_object_id(obj));
-                if (map.lookupGr(&chex)) |gr| {
+                if (map.lookupGr(c.git_object_id(obj))) |gr| {
                     var pbuf: [512]u8 = undefined;
                     const pth = std.fmt.bufPrint(&pbuf, "refs/tags/{s}", .{tname}) catch continue;
                     var hbuf: [65]u8 = undefined;
@@ -969,7 +1055,12 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
         if (c.git_repository_head(&hr, repo) == 0) {
             defer c.git_reference_free(hr);
             const sh = c.git_reference_shorthand(hr);
-            if (sh != null) try store.setHeadBranch(std.mem.span(sh));
+            if (sh != null) {
+                const name = std.mem.span(sh);
+                const current = if (map.updated) null else store.headBranch() catch null;
+                defer if (current) |branch| alloc.free(branch);
+                if (current == null or !std.mem.eql(u8, current.?, name)) try store.setHeadBranch(name);
+            }
         }
     }
 
@@ -1255,8 +1346,7 @@ fn exportChange(store: *Store, repo: ?*c.git_repository, map: *Gitmap, gr: Oid, 
     } else {
         try check(c.git_commit_create(&commit_oid, repo, null, sig, sig, null, msg_z.ptr, git_tree, @intCast(pn), parent_commits.items.ptr));
     }
-    const ghex = gitOidHex(&commit_oid);
-    if (fresh) try map.insertLatest(&ghex, commit_oid, gr) else try map.insert(&ghex, commit_oid, gr);
+    try map.insert(commit_oid, gr, fresh);
     return commit_oid;
 }
 
@@ -2083,13 +2173,12 @@ pub fn colocatedState(store: *Store, work_dir_path: []const u8, git_branch: ?[]c
         // A history this long is not one to move on an inference.
         if (seen > 100_000) return .foreign;
 
-        const hex = gitOidHex(&woid);
-        if (map.lookupGr(hex[0..]) != null) continue;
+        if (map.lookupGr(&woid) != null) continue;
 
         at_risk.total += 1;
         const i = at_risk.shown;
         if (i >= at_risk.ids.len) continue;
-        at_risk.ids[i] = hex;
+        at_risk.ids[i] = gitOidHex(&woid);
         var commit: ?*c.git_commit = null;
         if (c.git_commit_lookup(&commit, repo, &woid) == 0) {
             defer c.git_commit_free(commit);
@@ -2107,8 +2196,7 @@ pub fn colocatedState(store: *Store, work_dir_path: []const u8, git_branch: ?[]c
 
     // Every commit there is ours. The question left is whether the change git
     // is standing on is still on this branch.
-    const tip_hex = gitOidHex(&tip);
-    const stands_on = map.lookupGr(tip_hex[0..]) orelse return .foreign;
+    const stands_on = map.lookupGr(&tip) orelse return .foreign;
 
     var cur = sdt_tip;
     var walked: usize = 0;
@@ -2187,12 +2275,11 @@ pub fn lookupGitRef(store: *Store, work_dir_path: []const u8, spec: []const u8) 
     if (c.git_object_peel(&commit, obj, c.GIT_OBJECT_COMMIT) != 0) return .missing;
     defer c.git_object_free(commit);
 
-    const hex = gitOidHex(c.git_object_id(commit));
-
-    var map = Gitmap.load(store) catch return .{ .unmapped = hex };
+    const git_oid = c.git_object_id(commit);
+    var map = Gitmap.load(store) catch return .{ .unmapped = gitOidHex(git_oid) };
     defer map.deinit();
-    if (map.lookupGr(hex[0..])) |gr| return .{ .mapped = gr };
-    return .{ .unmapped = hex };
+    if (map.lookupGr(git_oid)) |gr| return .{ .mapped = gr };
+    return .{ .unmapped = gitOidHex(git_oid) };
 }
 
 /// Hex id of `branch`'s tip in the git repo at `work_dir_path`, or null when the
@@ -2338,7 +2425,7 @@ pub const FacadeAdapter = struct {
     }
 
     pub fn deinit(self: *FacadeAdapter) void {
-        self.batch.blobs.deinit(self.store.alloc);
+        self.batch.deinit(self.store.alloc);
         self.arena.deinit();
     }
 
@@ -2445,7 +2532,11 @@ pub const FacadeAdapter = struct {
         if (std.mem.eql(u8, op.kind, facade.OperationKind.stash)) {
             var map = try Gitmap.load(self.store);
             defer map.deinit();
-            if (map.lookupGr(op.observed_projection) != null) return .{ .refused = .{ .reason = facade.Reason.known } };
+            if (op.observed_projection.len == 40) {
+                if (parseGitOid(op.observed_projection)) |git_oid| {
+                    if (map.lookupGr(&git_oid) != null) return .{ .refused = .{ .reason = facade.Reason.known } };
+                }
+            }
             return .{ .importable = .{ .strategy = facade.Strategy.objects, .affected_refs = &.{} } };
         }
         return .{ .refused = .{ .reason = facade.Reason.unsupported } };
@@ -2497,7 +2588,7 @@ pub const FacadeAdapter = struct {
 
         const native = facade.evidenceField(op.evidence, "native") orelse return .{ .refused = .{ .reason = facade.Reason.unsupported } };
         var imported: usize = 0;
-        const known = map.lookupGr(op.observed_projection);
+        const known = if (op.observed_projection.len == 40) map.lookupGr(&tip) else null;
         const new = if (known != null and store.has(known.?))
             known.?
         else
@@ -2590,6 +2681,40 @@ pub fn pointColocatedHead(store: *Store, work_dir_path: []const u8, branch: []co
 // --- tests ---
 
 const testing = std.testing;
+
+test "gitmap keeps legacy aliases and their canonical git id on disk" {
+    ensureInit();
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const first_hex = "01" ** 20;
+    const second_hex = "02" ** 20;
+    const change_hex = "04" ** 32;
+    const first = parseGitOid(first_hex).?;
+    const second = parseGitOid(second_hex).?;
+    const change = try Oid.fromHex(change_hex);
+    try store.writeFileAtomic("gitmap", first_hex ++ " " ++ change_hex ++ "\n" ++ second_hex ++ " " ++ change_hex ++ "\n");
+    var map = try Gitmap.load(&store);
+    defer map.deinit();
+    try testing.expect(map.lookupGr(&first).?.eql(change));
+    try testing.expect(map.lookupGr(&second).?.eql(change));
+    const canonical = map.lookupGit(change).?;
+    try testing.expect(c.git_oid_equal(&second, &canonical) != 0);
+
+    try map.insert(first, change, true);
+    try map.save(&store);
+    const saved = try store.root.readFileAlloc(io, "gitmap", alloc, .unlimited);
+    defer alloc.free(saved);
+    try testing.expectEqualStrings(second_hex ++ " " ++ change_hex ++ "\n" ++ first_hex ++ " " ++ change_hex ++ "\n", saved);
+    var reopened = try Gitmap.load(&store);
+    defer reopened.deinit();
+    const preferred = reopened.lookupGit(change).?;
+    try testing.expect(c.git_oid_equal(&first, &preferred) != 0);
+}
 
 test "importHead from a libgit2-created repo" {
     ensureInit();
@@ -3423,7 +3548,7 @@ test "Git import resumes after its deadline and reuses unchanged blobs" {
     var map = try Gitmap.load(&store);
     defer map.deinit();
     var batch: ImportBatch = .{};
-    defer batch.blobs.deinit(alloc);
+    defer batch.deinit(alloc);
     const parent = try importCommit(&store, repo, &map, &first, null, &batch);
     batch.deadline = std.Io.Clock.now(.awake, io);
     try testing.expectError(error.GitImportDeferred, importReachable(&store, repo, &map, &second, &.{}, null, &batch));
@@ -3447,6 +3572,27 @@ test "Git import resumes after its deadline and reuses unchanged blobs" {
     defer object.freeTree(alloc, original_tree);
     try testing.expect(tree.entries[0].blob.eql(original_tree.entries[0].blob));
     try testing.expectEqual(@as(usize, 1), batch.blobs.count());
+}
+
+test "Git subtree memo owns paths and reuses only the same prefix" {
+    const alloc = testing.allocator;
+    var memo: SubtreeMemo = .{};
+    defer memo.deinit(alloc);
+    const id: [20]u8 = @splat(1);
+    var prefix = "dir".*;
+    var path = "dir/first".*;
+    const files = [_]object.TreeEntry{
+        .{ .path = &path, .blob = Oid.ofBytes("a"), .mode = .executable },
+        .{ .path = "dir/second", .blob = Oid.ofBytes("b"), .mode = .regular },
+    };
+    try memo.remember(alloc, id, &prefix, &files);
+    prefix[0] = 'x';
+    path[0] = 'x';
+    try testing.expect(memo.get(id, &prefix) == null);
+    const cached = memo.get(id, "dir").?;
+    try testing.expectEqualStrings("dir/first", cached[0].path);
+    try testing.expectEqual(object.Mode.executable, cached[0].mode);
+    try testing.expect(cached[1].blob.eql(files[1].blob));
 }
 
 test "importHead brings full history with parent chain" {

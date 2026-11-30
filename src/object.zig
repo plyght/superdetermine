@@ -28,17 +28,26 @@ pub const Mode = enum(u32) {
 };
 
 pub const Blob = struct {
+    const header_len = 1 + @sizeOf(u64) + @sizeOf(u32);
+    pub const single_chunk_encoded_len = header_len + Oid.len;
+
     total_size: u64,
     chunks: []const Oid,
 
     pub fn encode(self: Blob, alloc: std.mem.Allocator) ![]u8 {
-        var w = Writer.init(alloc);
-        errdefer w.deinit();
-        try w.byte(@intFromEnum(Kind.blob));
-        try w.putU64(self.total_size);
-        try w.putU32(@intCast(self.chunks.len));
-        for (self.chunks) |c| try w.oid(c);
-        return w.finish();
+        return self.encodeInto(try alloc.alloc(u8, header_len + self.chunks.len * Oid.len));
+    }
+
+    pub fn encodeInto(self: Blob, buffer: []u8) []u8 {
+        const bytes = buffer[0 .. header_len + self.chunks.len * Oid.len];
+        bytes[0] = @intFromEnum(Kind.blob);
+        std.mem.writeInt(u64, bytes[1..][0..@sizeOf(u64)], self.total_size, .big);
+        std.mem.writeInt(u32, bytes[header_len - @sizeOf(u32) ..][0..@sizeOf(u32)], @intCast(self.chunks.len), .big);
+        const payload = bytes[header_len..];
+        for (self.chunks, 0..) |chunk, i| {
+            @memcpy(payload[i * Oid.len ..][0..Oid.len], &chunk.bytes);
+        }
+        return bytes;
     }
 
     /// Decodes into memory owned by `alloc` (the chunk slice). Free with
@@ -67,17 +76,23 @@ pub const Tree = struct {
 
     /// Caller must ensure entries are sorted by path (use `lessThan`).
     pub fn encode(self: Tree, alloc: std.mem.Allocator) ![]u8 {
-        var w = Writer.init(alloc);
-        errdefer w.deinit();
-        try w.byte(@intFromEnum(Kind.tree));
-        try w.putU32(@intCast(self.entries.len));
+        const header_len = 1 + @sizeOf(u32);
+        const entry_header_len = @sizeOf(u32) + Oid.len + @sizeOf(u16);
+        var size = header_len + self.entries.len * entry_header_len;
+        for (self.entries) |e| size += e.path.len;
+
+        const bytes = try alloc.alloc(u8, size);
+        bytes[0] = @intFromEnum(Kind.tree);
+        std.mem.writeInt(u32, bytes[1..header_len], @intCast(self.entries.len), .big);
+        var remaining = bytes[header_len..];
         for (self.entries) |e| {
-            try w.putU32(@intFromEnum(e.mode));
-            try w.oid(e.blob);
-            try w.putU16(@intCast(e.path.len));
-            try w.bytes(e.path);
+            std.mem.writeInt(u32, remaining[0..@sizeOf(u32)], @intFromEnum(e.mode), .big);
+            @memcpy(remaining[@sizeOf(u32)..][0..Oid.len], &e.blob.bytes);
+            std.mem.writeInt(u16, remaining[entry_header_len - @sizeOf(u16) ..][0..@sizeOf(u16)], @intCast(e.path.len), .big);
+            @memcpy(remaining[entry_header_len..][0..e.path.len], e.path);
+            remaining = remaining[entry_header_len + e.path.len ..];
         }
-        return w.finish();
+        return bytes;
     }
 
     /// Decodes into memory owned by `alloc`. Free with `freeTree`.
@@ -245,10 +260,13 @@ const Reader = struct {
 
 test "blob roundtrip" {
     const alloc = std.testing.allocator;
-    const chunks = [_]Oid{ Oid.ofBytes("a"), Oid.ofBytes("b") };
+    const chunks = [_]Oid{ .{ .bytes = @splat(0) }, .{ .bytes = @splat(1) } };
     const blob = Blob{ .total_size = 123, .chunks = &chunks };
     const enc = try blob.encode(alloc);
     defer alloc.free(enc);
+    const expected = "B\x00\x00\x00\x00\x00\x00\x00\x7b\x00\x00\x00\x02" ++
+        ("\x00" ** Oid.len) ++ ("\x01" ** Oid.len);
+    try std.testing.expectEqualSlices(u8, expected, enc);
     const dec = try Blob.decode(alloc, enc);
     defer alloc.free(dec.chunks);
     try std.testing.expectEqual(@as(u64, 123), dec.total_size);
@@ -259,12 +277,16 @@ test "blob roundtrip" {
 test "tree roundtrip" {
     const alloc = std.testing.allocator;
     const entries = [_]TreeEntry{
-        .{ .mode = .regular, .path = "a.txt", .blob = Oid.ofBytes("a") },
-        .{ .mode = .executable, .path = "bin/run", .blob = Oid.ofBytes("r") },
+        .{ .mode = .regular, .path = "a.txt", .blob = .{ .bytes = @splat(0) } },
+        .{ .mode = .executable, .path = "bin/run", .blob = .{ .bytes = @splat(1) } },
     };
     const tree = Tree{ .entries = &entries };
     const enc = try tree.encode(alloc);
     defer alloc.free(enc);
+    const expected = "T\x00\x00\x00\x02" ++
+        "\x00\x00\x81\xa4" ++ ("\x00" ** Oid.len) ++ "\x00\x05a.txt" ++
+        "\x00\x00\x81\xed" ++ ("\x01" ** Oid.len) ++ "\x00\x07bin/run";
+    try std.testing.expectEqualSlices(u8, expected, enc);
     const dec = try Tree.decode(alloc, enc);
     defer freeTree(alloc, dec);
     try std.testing.expectEqual(@as(usize, 2), dec.entries.len);

@@ -17,6 +17,7 @@ const FICLONE: c_ulong = 0x40049409;
 pub const Error = error{
     BranchExists,
     CloneFailed,
+    NoSpaceLeft,
 };
 
 /// List branch names under `.sdt/refs/heads`. Caller frees each name and the slice.
@@ -114,22 +115,29 @@ pub fn work(io: std.Io, src_dir_path: []const u8, dst_dir_path: []const u8) !voi
                             "clonefile could not span {s} and {s} ({s}), and the copy fallback failed: {s}",
                             .{ src_dir_path, dst_dir_path, @tagName(err), @errorName(e) },
                         );
-                        return Error.CloneFailed;
+                        return storageError(e);
                     };
                     return;
                 },
                 else => {
                     recordCloneError("clonefile({s} -> {s}): {s}", .{ src_dir_path, dst_dir_path, @tagName(err) });
-                    return Error.CloneFailed;
+                    return if (err == .NOSPC or err == .DQUOT) Error.NoSpaceLeft else Error.CloneFailed;
                 },
             }
         }
     } else {
         workTree(io, src_dir_path, dst_dir_path) catch |e| {
             recordCloneError("copying {s} to {s}: {s}", .{ src_dir_path, dst_dir_path, @errorName(e) });
-            return Error.CloneFailed;
+            return storageError(e);
         };
     }
+}
+
+fn storageError(err: anyerror) Error {
+    return switch (err) {
+        error.NoSpaceLeft, error.DiskQuota => Error.NoSpaceLeft,
+        else => Error.CloneFailed,
+    };
 }
 
 /// Recursively recreate the src tree at dst. On Linux each regular file is

@@ -75,6 +75,11 @@ pub fn looksLikeRevspec(s: []const u8) bool {
     return s.len >= 1 and s[0] == '@';
 }
 
+pub fn usesVerdictSelector(spec: []const u8) bool {
+    const p = parse(spec) catch return false;
+    return p.sigil and (std.mem.eql(u8, p.selector, "green") or std.mem.eql(u8, p.selector, "red"));
+}
+
 const Parsed = struct {
     selector: []const u8,
     back: usize,
@@ -515,13 +520,15 @@ fn captureAt(f: *Fixture, alloc: std.mem.Allocator, body: []const u8, ms: i64, c
     try f.work.writeFile(io, .{ .sub_path = "a.txt", .data = body });
     const r = try moment.capture(&f.store, f.work, cause, .{ .enabled = true, .keyframe_interval = 3 });
     var m = r.captured;
+    m.ms = ms;
+    m.id = moment.computeId(m.branch, m.full_tree, m.ms);
     // Rewrite the log's last line with the chosen timestamp.
     const all = try moment.readAll(&f.store, alloc);
     defer moment.freeMoments(alloc, all);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
-    for (all, 0..) |rec, i| {
-        const t = if (i == all.len - 1) ms else rec.ms;
+    for (all, 0..) |captured, i| {
+        const rec = if (i == all.len - 1) m else captured;
         var id_hex: [16]u8 = undefined;
         _ = rec.shortId(&id_hex);
         var full_hex: [Oid.len * 2]u8 = undefined;
@@ -529,11 +536,10 @@ fn captureAt(f: *Fixture, alloc: std.mem.Allocator, body: []const u8, ms: i64, c
         _ = rec.full_tree.toHex(&full_hex);
         _ = rec.repr.toHex(&repr_hex);
         try out.print(alloc, "{s} {d} {s} {s} {s} {s}\t{s}\n", .{
-            &id_hex, t, &full_hex, &repr_hex, rec.kind.label(), rec.cause.label(), rec.branch,
+            &id_hex, rec.ms, &full_hex, &repr_hex, rec.kind.label(), rec.cause.label(), rec.branch,
         });
     }
     try f.store.root.writeFile(std.testing.io, .{ .sub_path = moment.log_path, .data = out.items });
-    m.ms = ms;
     return m;
 }
 
@@ -797,6 +803,19 @@ fn freeEntries(alloc: std.mem.Allocator, entries: []object.TreeEntry) void {
     alloc.free(entries);
 }
 
+fn writeAmbiguousTwin(f: *Fixture) !Oid {
+    const tree = try f.store.writeTree(.{ .entries = &.{} });
+    return f.store.writeChange(.{
+        .tree = tree,
+        .parents = &.{},
+        .change_id = [_]u8{0} ** 16,
+        .timestamp = @divTrunc(base_ms, 1000),
+        .tz_offset_min = 0,
+        .author = "t <t@t>",
+        .message = "twin 62852",
+    });
+}
+
 test "a change id from the log resolves, bare and with the sigil" {
     const alloc = testing.allocator;
     var f = try fixture(alloc);
@@ -850,26 +869,7 @@ test "an ambiguous id prefix names its candidates" {
     _ = first.toHex(&first_hex);
     const prefix = first_hex[0..4];
 
-    const tree = try f.store.writeTree(.{ .entries = &.{} });
-    var i: usize = 0;
-    const twin = while (i < 8_000_000) : (i += 1) {
-        var msg_buf: [32]u8 = undefined;
-        const message = try std.fmt.bufPrint(&msg_buf, "twin {d}", .{i});
-        const enc = try object.Change.encode(.{
-            .tree = tree,
-            .parents = &.{},
-            .change_id = [_]u8{0} ** 16,
-            .timestamp = @divTrunc(base_ms, 1000),
-            .tz_offset_min = 0,
-            .author = "t <t@t>",
-            .message = message,
-        }, alloc);
-        defer alloc.free(enc);
-        var cand_hex: [Oid.len * 2]u8 = undefined;
-        _ = Oid.ofBytes(enc).toHex(&cand_hex);
-        if (!hexHasPrefix(&cand_hex, prefix)) continue;
-        break try f.store.writeRaw(enc);
-    } else return error.NoTwinFound;
+    const twin = try writeAmbiguousTwin(&f);
     try testing.expect(!twin.eql(first));
     try f.store.updateRef("side", twin);
 
@@ -1158,26 +1158,7 @@ test "an unbranched twin still makes a prefix ambiguous" {
     _ = first.toHex(&first_hex);
     const prefix = first_hex[0..4];
 
-    const tree = try f.store.writeTree(.{ .entries = &.{} });
-    var i: usize = 0;
-    const twin = while (i < 8_000_000) : (i += 1) {
-        var msg_buf: [32]u8 = undefined;
-        const message = try std.fmt.bufPrint(&msg_buf, "twin {d}", .{i});
-        const enc = try object.Change.encode(.{
-            .tree = tree,
-            .parents = &.{},
-            .change_id = [_]u8{0} ** 16,
-            .timestamp = @divTrunc(base_ms, 1000),
-            .tz_offset_min = 0,
-            .author = "t <t@t>",
-            .message = message,
-        }, alloc);
-        defer alloc.free(enc);
-        var cand_hex: [Oid.len * 2]u8 = undefined;
-        _ = Oid.ofBytes(enc).toHex(&cand_hex);
-        if (!hexHasPrefix(&cand_hex, prefix)) continue;
-        break try f.store.writeRaw(enc);
-    } else return error.NoTwinFound;
+    const twin = try writeAmbiguousTwin(&f);
 
     try oplog.record(&f.store, .{
         .kind = .snapshot,

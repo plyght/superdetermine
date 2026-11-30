@@ -210,7 +210,7 @@ fn applyOp(store: *Store, op: OpRecord, target: Oid, work_dir: ?std.Io.Dir) !voi
     try checks.reconcile(store, wd, tree.entries);
 }
 
-fn applyRef(store: *Store, branch: []const u8, target: Oid) !void {
+pub fn applyRef(store: *Store, branch: []const u8, target: Oid) !void {
     if (target.isZero()) {
         var buf: [256]u8 = undefined;
         const p = try std.fmt.bufPrint(&buf, "refs/heads/{s}", .{branch});

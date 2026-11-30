@@ -812,13 +812,16 @@ fn isMarkerLine(line: []const u8, ch: u8) bool {
 /// growing with history, and losing it costs one slow status.
 pub const CleanBlobs = struct {
     const file = "marker-clean";
+    const State = enum { pending, retained, added };
 
-    seen: std.AutoHashMapUnmanaged([Oid.len]u8, void),
-    keep: std.AutoHashMapUnmanaged([Oid.len]u8, void),
+    blobs: std.AutoHashMapUnmanaged([Oid.len]u8, State) = .empty,
     alloc: std.mem.Allocator,
+    pending: u32 = 0,
+    added: bool = false,
+    loaded: bool = false,
 
     pub fn load(store: *Store, alloc: std.mem.Allocator) CleanBlobs {
-        var self: CleanBlobs = .{ .seen = .empty, .keep = .empty, .alloc = alloc };
+        var self: CleanBlobs = .{ .alloc = alloc };
         const data = store.root.readFileAlloc(store.io, file, alloc, .unlimited) catch return self;
         defer alloc.free(data);
         var lines = std.mem.splitScalar(u8, data, '\n');
@@ -826,31 +829,50 @@ pub const CleanBlobs = struct {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len != Oid.len * 2) continue;
             const o = Oid.fromHex(line) catch continue;
-            self.seen.put(alloc, o.bytes, {}) catch return self;
+            self.blobs.put(alloc, o.bytes, .pending) catch break;
         }
+        self.pending = self.blobs.count();
+        self.loaded = data.len == @as(usize, self.pending) * (Oid.len * 2 + 1);
         return self;
     }
 
     pub fn deinit(self: *CleanBlobs) void {
-        self.seen.deinit(self.alloc);
-        self.keep.deinit(self.alloc);
+        self.blobs.deinit(self.alloc);
     }
 
-    pub fn isClean(self: *const CleanBlobs, o: Oid) bool {
-        return self.seen.contains(o.bytes);
+    pub fn keepKnownClean(self: *CleanBlobs, o: Oid) bool {
+        const state = self.blobs.getPtr(o.bytes) orelse return false;
+        if (state.* == .added) return false;
+        self.retain(state);
+        return true;
+    }
+
+    fn retain(self: *CleanBlobs, state: *State) void {
+        if (state.* == .pending) {
+            state.* = .retained;
+            self.pending -= 1;
+        }
     }
 
     /// Record that `o` holds no markers, and that it is still in the tree.
     pub fn markClean(self: *CleanBlobs, o: Oid) void {
-        self.keep.put(self.alloc, o.bytes, {}) catch {};
+        const slot = self.blobs.getOrPut(self.alloc, o.bytes) catch return;
+        if (slot.found_existing) {
+            self.retain(slot.value_ptr);
+        } else {
+            slot.value_ptr.* = .added;
+            self.added = true;
+        }
     }
 
     pub fn save(self: *CleanBlobs, store: *Store) void {
+        if (self.loaded and self.pending == 0 and !self.added) return;
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.alloc);
-        var it = self.keep.keyIterator();
-        while (it.next()) |k| {
-            const o = Oid{ .bytes = k.* };
+        var it = self.blobs.iterator();
+        while (it.next()) |item| {
+            if (item.value_ptr.* == .pending) continue;
+            const o = Oid{ .bytes = item.key_ptr.* };
             var hex: [Oid.len * 2]u8 = undefined;
             _ = o.toHex(&hex);
             out.appendSlice(self.alloc, &hex) catch return;

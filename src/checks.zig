@@ -398,11 +398,18 @@ fn resolve(alloc: std.mem.Allocator, work_abs: []const u8, path: []const u8) ![]
 fn digestOf(io: std.Io, alloc: std.mem.Allocator, work_abs: []const u8, path: []const u8) ?Oid {
     const abs = resolve(alloc, work_abs, path) catch return null;
     defer alloc.free(abs);
-    const data = std.Io.Dir.cwd().readFileAlloc(io, abs, alloc, .unlimited) catch return null;
-    defer alloc.free(data);
+    const file = std.Io.Dir.cwd().openFile(io, abs, .{ .allow_directory = builtin.os.tag != .windows }) catch return null;
+    defer file.close(io);
     var hasher = oid.Hasher.init();
     hasher.update("sdt-input-v1");
-    hasher.update(data);
+    var buf: [128 * 1024]u8 = undefined;
+    while (true) {
+        const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return null,
+        };
+        hasher.update(buf[0..n]);
+    }
     return hasher.finalOid();
 }
 
@@ -482,38 +489,109 @@ pub fn reconcile(
     dest: std.Io.Dir,
     entries: []const object.TreeEntry,
 ) !void {
-    const io = store.io;
-    const alloc = store.alloc;
-
-    var want = std.StringHashMap(Oid).init(alloc);
-    defer want.deinit();
-    for (entries) |e| try want.put(e.path, e.blob);
-    try lazy.ensureEntries(store, entries);
-
     // Delete tracked paths the target does not have. The clone's own tracked
     // set is whatever `captureEntries` sees in it.
     const present = try workspace.captureEntries(store, dest);
-    defer workspace.freeTreeEntries(alloc, present);
-    for (present) |e| {
-        if (want.contains(e.path)) continue;
-        dest.deleteFile(io, e.path) catch {};
-    }
+    defer workspace.freeTreeEntries(store.alloc, present);
+    _ = try reconcileFromEntries(store, dest, present, entries);
+}
 
-    var have = std.StringHashMap(Oid).init(alloc);
-    defer have.deinit();
-    for (present) |e| try have.put(e.path, e.blob);
+pub fn reconcileScratch(store: *Store, dest: std.Io.Dir, entries: []const object.TreeEntry) !void {
+    const present = try workspace.captureScratchEntries(store, dest);
+    defer workspace.freeTreeEntries(store.alloc, present);
+    _ = try reconcileEntries(store, dest, present, entries, builtin.os.tag == .macos);
+}
 
-    for (entries) |e| {
-        if (have.get(e.path)) |cur| {
-            if (cur.eql(e.blob)) continue;
+pub fn reconcileFromEntries(
+    store: *Store,
+    dest: std.Io.Dir,
+    present: []const object.TreeEntry,
+    entries: []const object.TreeEntry,
+) !usize {
+    return reconcileEntries(store, dest, present, entries, false);
+}
+
+fn reconcileEntries(
+    store: *Store,
+    dest: std.Io.Dir,
+    present: []const object.TreeEntry,
+    entries: []const object.TreeEntry,
+    preserve_shared_blocks: bool,
+) !usize {
+    const io = store.io;
+    const alloc = store.alloc;
+
+    try lazy.ensureEntries(store, entries);
+
+    var changes: workspace.ContentChanges = .{ .before = present, .after = entries };
+    var changed: usize = 0;
+    var write_needed = false;
+    while (changes.next()) |change| {
+        changed += 1;
+        if (change.kind == .deleted) {
+            dest.deleteFile(io, change.entry.path) catch {};
+        } else {
+            write_needed = true;
         }
-        if (std.fs.path.dirnamePosix(e.path)) |dir| {
-            dest.createDirPath(io, dir) catch {};
-        }
-        const data = try store.readFileContent(e.blob);
-        defer alloc.free(data);
-        try dest.writeFile(io, .{ .sub_path = e.path, .data = data });
     }
+    if (!write_needed) return changed;
+
+    changes = .{ .before = present, .after = entries };
+    var last_dir: ?[]const u8 = null;
+    var cached: ?struct { blob: Oid, data: []u8 } = null;
+    defer if (cached) |entry| alloc.free(entry.data);
+    while (changes.next()) |change| {
+        if (change.kind == .deleted) continue;
+        const entry = change.entry;
+        const parent = std.fs.path.dirnamePosix(entry.path);
+        if (parent) |dir| {
+            if (last_dir == null or !std.mem.eql(u8, last_dir.?, dir)) {
+                dest.createDirPath(io, dir) catch {};
+                last_dir = dir;
+            }
+        }
+        if (cached == null or !cached.?.blob.eql(entry.blob)) {
+            if (cached) |previous| alloc.free(previous.data);
+            cached = null;
+            cached = .{ .blob = entry.blob, .data = try store.readFileContent(entry.blob) };
+        }
+        const file: std.Io.Dir.WriteFileOptions = .{ .sub_path = entry.path, .data = cached.?.data };
+        if (preserve_shared_blocks and change.kind == .modified and
+            (entry.mode == .regular or entry.mode == .executable) and file.data.len >= 1024 * 1024 and
+            try patchScratchFile(io, dest, file)) continue;
+        dest.writeFile(io, file) catch |err| {
+            if (err != error.FileNotFound or parent == null) return err;
+            dest.createDirPath(io, parent.?) catch {};
+            try dest.writeFile(io, file);
+        };
+    }
+    return changed;
+}
+
+fn patchScratchFile(io: std.Io, dest: std.Io.Dir, target: std.Io.Dir.WriteFileOptions) !bool {
+    const file = dest.openFile(io, target.sub_path, .{ .mode = .read_write, .follow_symlinks = false }) catch return false;
+    defer file.close(io);
+    const stat = file.stat(io) catch return false;
+    if (stat.kind != .file or stat.size != target.data.len) return false;
+
+    var buf: [64 * 1024]u8 = undefined;
+    var offset: usize = 0;
+    var write_start: usize = 0;
+    while (offset < target.data.len) {
+        const size = @min(buf.len, target.data.len - offset);
+        const current = buf[0..size];
+        const wanted = target.data[offset..][0..size];
+        const read = file.readPositionalAll(io, current, offset) catch return false;
+        if (read != size) return false;
+        if (std.mem.eql(u8, current, wanted)) {
+            if (write_start < offset) try file.writePositionalAll(io, target.data[write_start..offset], write_start);
+            write_start = offset + size;
+        }
+        offset += size;
+    }
+    if (write_start == 0) return false;
+    if (write_start < offset) try file.writePositionalAll(io, target.data[write_start..offset], write_start);
+    return true;
 }
 
 // --- running ---
@@ -670,6 +748,33 @@ fn finishWait(pid: std.c.pid_t, status: *c_int) !void {
     }
 }
 
+fn waitForExitEvent(io: std.Io, pid: std.c.pid_t, cutoff: std.Io.Timestamp) bool {
+    const queue = std.c.kqueue();
+    if (queue < 0) return false;
+    defer _ = std.c.close(queue);
+
+    const event = std.c.Kevent{
+        .ident = @intCast(pid),
+        .filter = std.c.EVFILT.PROC,
+        .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+        .fflags = std.c.NOTE.EXIT,
+        .data = 0,
+        .udata = 0,
+    };
+    var ready: [1]std.c.Kevent = undefined;
+    while (true) {
+        const remaining = std.Io.Clock.now(.awake, io).durationTo(cutoff).nanoseconds;
+        if (remaining <= 0) return true;
+        const limit: std.c.timespec = .{
+            .sec = @intCast(@divTrunc(remaining, std.time.ns_per_s)),
+            .nsec = @intCast(@mod(remaining, std.time.ns_per_s)),
+        };
+        const result = std.c.kevent(queue, &.{event}, 1, &ready, 1, &limit);
+        if (result == 0 or (result < 0 and errno() == .INTR)) continue;
+        return result > 0 and ready[0].flags & std.c.EV.ERROR == 0 and ready[0].fflags & std.c.NOTE.EXIT != 0;
+    }
+}
+
 /// Wait up to `budget_ms` for the child. True when it was reaped.
 ///
 /// The clock is `.awake`, so a machine that slept for an hour mid-run does not
@@ -679,6 +784,7 @@ fn reap(io: std.Io, pid: std.c.pid_t, status: *c_int, cutoff: std.Io.Timestamp) 
     const nonblocking = cutoff.nanoseconds != infinite_deadline.nanoseconds;
     const opts = wait_exited | wait_nowait | if (nonblocking) @as(c_int, std.c.W.NOHANG) else 0;
     var nap_ms: i64 = 2;
+    var event_waited = false;
     while (true) {
         var info = std.mem.zeroes(std.c.siginfo_t);
         if (waitid(wait_pid, pid, &info, opts) != 0) {
@@ -692,6 +798,10 @@ fn reap(io: std.Io, pid: std.c.pid_t, status: *c_int, cutoff: std.Io.Timestamp) 
         }
         const left = std.Io.Clock.now(.awake, io).durationTo(cutoff);
         if (left.nanoseconds <= 0) return false;
+        if (builtin.os.tag == .macos and nonblocking and !event_waited) {
+            event_waited = true;
+            if (waitForExitEvent(io, pid, cutoff)) continue;
+        }
         const sleep_for = @min(left.nanoseconds, std.Io.Duration.fromMilliseconds(nap_ms).nanoseconds);
         std.Io.sleep(io, .fromNanoseconds(sleep_for), .awake) catch {};
         nap_ms = @min(nap_ms * 2, 128);
@@ -778,13 +888,13 @@ pub fn gradeEntries(
 
     // A leftover clone from a killed run must not poison this one.
     defer removeTree(io, dst_abs);
-    branches.work(io, src_abs, dst_abs) catch return Error.CloneFailed;
+    try branches.work(io, src_abs, dst_abs);
     if (std.Io.Clock.now(.awake, io).nanoseconds >= deadline.nanoseconds) return .{ .outcome = timedOut() };
 
     var dst = try std.Io.Dir.openDirAbsolute(io, dst_abs, .{ .iterate = true });
     defer dst.close(io);
 
-    try reconcile(store, dst, entries);
+    try reconcileScratch(store, dst, entries);
     if (std.Io.Clock.now(.awake, io).nanoseconds >= deadline.nanoseconds) return .{ .outcome = timedOut() };
 
     // Arming has to come after both the clone and the reconcile: a clone
@@ -1057,6 +1167,25 @@ test "globs match a name and nothing else" {
     try testing.expect(!globMatch("exact", "exacts"));
 }
 
+test "an input larger than the read buffer keeps its exact digest" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try alloc.alloc(u8, 128 * 1024 + 19);
+    defer alloc.free(bytes);
+    for (bytes, 0..) |*byte, i| byte.* = @truncate(i);
+    try tmp.dir.writeFile(io, .{ .sub_path = "external.lock", .data = bytes });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+
+    var expected = oid.Hasher.init();
+    expected.update("sdt-input-v1");
+    expected.update(bytes);
+    const actual = digestOf(io, alloc, root, "external.lock").?;
+    try testing.expect(actual.eql(expected.finalOid()));
+}
+
 test "declared inputs are itemized, and a change names the file" {
     const alloc = testing.allocator;
     const io = std.testing.io;
@@ -1254,6 +1383,61 @@ test "reconcile brings a directory to a target tree" {
     try testing.expectEqualStrings("doomed", gone);
 
     try testing.expectError(error.FileNotFound, dst.access(io, "extra.txt", .{}));
+}
+
+test "scratch reconciliation restores changed blocks of a large file" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+    var scratch = try tmp.dir.createDirPathOpen(io, "scratch", .{ .open_options = .{ .iterate = true } });
+    defer scratch.close(io);
+
+    const target = try alloc.alloc(u8, 1024 * 1024 + 17);
+    defer alloc.free(target);
+    @memset(target, 'a');
+    try scratch.writeFile(io, .{ .sub_path = "asset", .data = target });
+    target[17] = 'b';
+    target[target.len - 1] = 'c';
+
+    const blob = try store.writeFileContent(target);
+    try reconcileScratch(&store, scratch, &.{.{ .mode = .regular, .path = "asset", .blob = blob }});
+    const got = try scratch.readFileAlloc(io, "asset", alloc, .limited(target.len + 1));
+    defer alloc.free(got);
+    try testing.expectEqualSlices(u8, target, got);
+}
+
+test "scratch reconciliation does not persist the scratch files or replace the live index" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    var live = try tmp.dir.createDirPathOpen(io, "live", .{ .open_options = .{ .iterate = true } });
+    defer live.close(io);
+    var scratch = try tmp.dir.createDirPathOpen(io, "scratch", .{ .open_options = .{ .iterate = true } });
+    defer scratch.close(io);
+    try live.writeFile(io, .{ .sub_path = "tracked", .data = "current" });
+    try scratch.writeFile(io, .{ .sub_path = "tracked", .data = "scratch-only content" });
+    const target = try workspace.captureEntries(&store, live);
+    defer workspace.freeTreeEntries(alloc, target);
+    const before = try store.root.readFileAlloc(io, "index", alloc, .unlimited);
+    defer alloc.free(before);
+
+    try reconcileScratch(&store, scratch, target);
+
+    const restored = try scratch.readFileAlloc(io, "tracked", alloc, .unlimited);
+    defer alloc.free(restored);
+    try testing.expectEqualStrings("current", restored);
+    try testing.expect(!store.has(try store.hashFileContent("scratch-only content")));
+    try testing.expect(!store.has(Oid.ofBytes("scratch-only content")));
+    const after = try store.root.readFileAlloc(io, "index", alloc, .unlimited);
+    defer alloc.free(after);
+    try testing.expectEqualStrings(before, after);
 }
 
 test "settings stay inert until a check is configured" {

@@ -349,13 +349,33 @@ fn obtain(st: *Store, alloc: std.mem.Allocator, src: anytype, o: Oid) ![]u8 {
     if (st.has(o)) return st.readRaw(o);
     const raw = try src.fetch(alloc, o);
     errdefer alloc.free(raw);
-    if (!Oid.ofBytes(raw).eql(o)) return Error.HashMismatch;
-    _ = try st.writeRaw(raw);
+    st.writeRawMatching(o, raw) catch |err| switch (err) {
+        Store.Error.ObjectIdMismatch => return Error.HashMismatch,
+        else => return err,
+    };
     return raw;
 }
 
+const GraphLevel = enum(u2) { unseen, metadata, chunks };
+
+const GraphVisit = packed struct(u8) {
+    change: bool = false,
+    tree: GraphLevel = .unseen,
+    blob: GraphLevel = .unseen,
+    chunk: bool = false,
+    reserved: u2 = 0,
+};
+
+const GraphSeen = std.AutoHashMap([Oid.len]u8, GraphVisit);
+
+fn graphVisit(seen: *GraphSeen, o: Oid) !*GraphVisit {
+    const entry = try seen.getOrPut(o.bytes);
+    if (!entry.found_existing) entry.value_ptr.* = .{};
+    return entry.value_ptr;
+}
+
 fn importGraph(st: *Store, alloc: std.mem.Allocator, src: anytype, refs: []const Ref, thin: bool) !void {
-    var seen = Seen.init(alloc);
+    var seen = GraphSeen.init(alloc);
     defer seen.deinit();
 
     var stack: std.ArrayList(Oid) = .empty;
@@ -366,7 +386,9 @@ fn importGraph(st: *Store, alloc: std.mem.Allocator, src: anytype, refs: []const
 
     while (stack.pop()) |o| {
         if (o.isZero()) continue;
-        if ((try seen.getOrPut(o.bytes)).found_existing) continue;
+        const change_visit = try graphVisit(&seen, o);
+        if (change_visit.change) continue;
+        change_visit.change = true;
 
         const change_raw = try obtain(st, alloc, src, o);
         defer alloc.free(change_raw);
@@ -374,24 +396,28 @@ fn importGraph(st: *Store, alloc: std.mem.Allocator, src: anytype, refs: []const
         defer object.freeChange(alloc, change);
         for (change.parents) |p| try stack.append(alloc, p);
 
-        const with_chunks = if (head_change) |h| h.eql(o) else true;
-        if (!with_chunks and seen.contains(change.tree.bytes)) continue;
-        try seen.put(change.tree.bytes, {});
+        const level: GraphLevel = if (head_change) |h| (if (h.eql(o)) .chunks else .metadata) else .chunks;
+        const tree_visit = try graphVisit(&seen, change.tree);
+        if (tree_visit.tree == level or tree_visit.tree == .chunks) continue;
+        tree_visit.tree = level;
         const tree_raw = try obtain(st, alloc, src, change.tree);
         defer alloc.free(tree_raw);
         const tree = try object.Tree.decode(alloc, tree_raw);
         defer object.freeTree(alloc, tree);
 
         for (tree.entries) |e| {
-            if (!with_chunks and seen.contains(e.blob.bytes)) continue;
-            try seen.put(e.blob.bytes, {});
+            const blob_visit = try graphVisit(&seen, e.blob);
+            if (blob_visit.blob == level or blob_visit.blob == .chunks) continue;
+            blob_visit.blob = level;
             const blob_raw = try obtain(st, alloc, src, e.blob);
             defer alloc.free(blob_raw);
-            if (!with_chunks) continue;
+            if (level == .metadata) continue;
             const blob = try object.Blob.decode(alloc, blob_raw);
             defer alloc.free(blob.chunks);
             for (blob.chunks) |c| {
-                if ((try seen.getOrPut(c.bytes)).found_existing) continue;
+                const chunk_visit = try graphVisit(&seen, c);
+                if (chunk_visit.chunk or chunk_visit.change or chunk_visit.tree != .unseen or chunk_visit.blob != .unseen) continue;
+                chunk_visit.chunk = true;
                 const chunk = try obtain(st, alloc, src, c);
                 alloc.free(chunk);
             }
@@ -1353,6 +1379,28 @@ test "bundle roundtrips into a fresh store" {
     }
 
     try importBundle(&dst, alloc, s, bytes);
+
+    try src.updateRef("first", change.parents[0]);
+    const two_refs = try buildBundle(&src, alloc, s, &.{ "main", "first" });
+    defer alloc.free(two_refs);
+    var opened = try openBundle(alloc, s, two_refs);
+    defer opened.deinit(alloc);
+    var thin_dir = std.testing.tmpDir(.{});
+    defer thin_dir.cleanup();
+    var thin = try Store.init(io, alloc, thin_dir.dir);
+    defer thin.deinit();
+    try thin.setHeadBranch("main");
+    const imported = try importOpenedWith(&thin, alloc, &opened, true);
+    imported.deinit(alloc);
+    try testing.expect((try thin.readRef("main")).eql(tip));
+    try testing.expect((try thin.readRef("first")).eql(change.parents[0]));
+    for (tree.entries) |entry| {
+        const content = try thin.readFileContent(entry.blob);
+        defer alloc.free(content);
+        const expected = try src.readFileContent(entry.blob);
+        defer alloc.free(expected);
+        try testing.expectEqualSlices(u8, expected, content);
+    }
 }
 
 test "a wrong key cannot open a bundle" {

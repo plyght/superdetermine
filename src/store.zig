@@ -93,6 +93,7 @@ pub const Store = struct {
         ObjectNotFound,
         ContentUnavailable,
         CorruptObject,
+        ObjectIdMismatch,
         RefNotFound,
         InvalidRef,
     };
@@ -155,17 +156,21 @@ pub const Store = struct {
         // Request iteration so this is a real read-only directory descriptor.
         var dir = try self.root.openDir(self.io, sub_path, .{ .iterate = true });
         defer dir.close(self.io);
+        try self.syncDirHandle(dir, barrier);
+    }
+
+    fn syncDirHandle(self: *Store, dir: std.Io.Dir, barrier: Barrier) !void {
         try syncFile(self.io, .{ .handle = dir.handle, .flags = .{ .nonblocking = false } }, barrier);
     }
 
     /// Write the staging copy of an atomic write. Under `strict` the bytes are
     /// on the disk before the rename that publishes them, so the name and the
     /// content can never land out of order.
-    fn writeStaged(self: *Store, sub_path: []const u8, content: []const u8, barrier: Barrier) !void {
+    fn writeStaged(self: *Store, dir: std.Io.Dir, sub_path: []const u8, content: []const u8, barrier: Barrier) !void {
         if (self.durability == .fast) {
-            return self.root.writeFile(self.io, .{ .sub_path = sub_path, .data = content });
+            return dir.writeFile(self.io, .{ .sub_path = sub_path, .data = content });
         }
-        var file = try self.root.createFile(self.io, sub_path, .{});
+        var file = try dir.createFile(self.io, sub_path, .{});
         defer file.close(self.io);
         try file.writePositionalAll(self.io, content, 0);
         try syncFile(self.io, file, barrier);
@@ -212,16 +217,15 @@ pub const Store = struct {
         return buf;
     }
 
-    fn unpackFromDisk(self: *Store, raw: []u8) ![]u8 {
-        if (raw.len < packed_header_len or !std.mem.startsWith(u8, raw, packed_magic)) return raw;
-        defer self.alloc.free(raw);
+    fn unpackFromDisk(self: *Store, raw: []const u8) !?[]u8 {
+        if (raw.len < packed_header_len or !std.mem.startsWith(u8, raw, packed_magic)) return null;
         const method = raw[packed_magic.len];
         const raw_len: usize = @intCast(std.mem.readInt(u64, raw[packed_magic.len + 1 ..][0..8], .little));
         const payload = raw[packed_header_len..];
         switch (method) {
             0 => {
                 if (payload.len != raw_len) return Error.CorruptObject;
-                return self.alloc.dupe(u8, payload);
+                return try self.alloc.dupe(u8, payload);
             },
             1 => {
                 var source = std.Io.Reader.fixed(payload);
@@ -257,13 +261,24 @@ pub const Store = struct {
     /// Walk up from `dir` to find the nearest repo (like git's discovery).
     pub fn discover(io: std.Io, alloc: std.mem.Allocator, start: std.Io.Dir) !Store {
         var dir = start;
-        var depth: usize = 0;
-        while (depth < 64) : (depth += 1) {
+        var owns_dir = false;
+        defer if (owns_dir) dir.close(io);
+        for (0..64) |depth| {
             if (dir.access(io, dir_name, .{})) |_| return open(io, alloc, dir) else |_| {}
+            if (depth == 63 or (owns_dir and depth % 8 == 0 and isFilesystemRoot(io, dir))) break;
             const parent = dir.openDir(io, "..", .{}) catch return Error.NotARepo;
+            if (owns_dir) dir.close(io);
             dir = parent;
+            owns_dir = true;
         }
         return Error.NotARepo;
+    }
+
+    fn isFilesystemRoot(io: std.Io, dir: std.Io.Dir) bool {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const len = dir.realPath(io, &buf) catch return false;
+        const path = buf[0..len];
+        return std.fs.path.isAbsolute(path) and std.fs.path.dirname(path) == null;
     }
 
     pub fn deinit(self: *Store) void {
@@ -289,21 +304,55 @@ pub const Store = struct {
     /// Store raw content under its BLAKE3 address. Idempotent. Returns the Oid.
     pub fn writeRaw(self: *Store, content: []const u8) !Oid {
         const o = Oid.ofBytes(content);
-        if (self.has(o)) return o;
+        try self.writeRawAt(o, content);
+        return o;
+    }
+
+    pub fn writeRawMatching(self: *Store, expected: Oid, content: []const u8) !void {
+        if (!Oid.ofBytes(content).eql(expected)) return Error.ObjectIdMismatch;
+        try self.writeRawAt(expected, content);
+    }
+
+    fn writeRawAt(self: *Store, o: Oid, content: []const u8) !void {
+        if (!self.has(o)) try self.writeObject(o, content, null, null);
+    }
+
+    const ObjectShard = struct {
+        prefix: u8,
+        dir: std.Io.Dir,
+    };
+
+    fn writeObject(self: *Store, o: Oid, content: []const u8, encoded: ?[]const u8, cached: ?*?ObjectShard) !void {
         var buf: [80]u8 = undefined;
         var shardbuf: [32]u8 = undefined;
         var hex: [Oid.len * 2]u8 = undefined;
         _ = o.toHex(&hex);
         const shard = std.fmt.bufPrint(&shardbuf, "objects/{s}", .{hex[0..2]}) catch unreachable;
-        try self.root.createDirPath(self.io, shard);
+        const dir = if (cached) |slot| blk: {
+            if (slot.*) |current| {
+                if (current.prefix == o.bytes[0]) break :blk current.dir;
+                current.dir.close(self.io);
+                slot.* = null;
+            }
+            try self.root.createDirPath(self.io, shard);
+            const opened = try self.root.openDir(self.io, shard, .{
+                .iterate = self.durability == .strict,
+                .follow_symlinks = false,
+            });
+            slot.* = .{ .prefix = o.bytes[0], .dir = opened };
+            break :blk opened;
+        } else blk: {
+            try self.root.createDirPath(self.io, shard);
+            break :blk self.root;
+        };
 
         var namebuf: [64]u8 = undefined;
         const name = try tempName(self.io, &namebuf);
         var tbuf: [96]u8 = undefined;
-        const tp = std.fmt.bufPrint(&tbuf, "objects/{s}/{s}", .{ hex[0..2], name }) catch unreachable;
+        const tp = if (cached != null) name else std.fmt.bufPrint(&tbuf, "objects/{s}/{s}", .{ hex[0..2], name }) catch unreachable;
 
-        errdefer self.root.deleteFile(self.io, tp) catch {};
-        const packed_bytes = try self.packForDisk(content);
+        errdefer dir.deleteFile(self.io, tp) catch {};
+        const packed_bytes = if (encoded == null) try self.packForDisk(content) else null;
         defer if (packed_bytes) |b| self.alloc.free(b);
         // Stage beside the destination, then rename: a reader in another
         // process sees the object whole or not at all, never truncated.
@@ -311,19 +360,74 @@ pub const Store = struct {
         // object nothing names yet is not worth a device-cache flush of its
         // own: the `full` barrier taken when a ref or a log record finally
         // names it covers every object written before it.
-        try self.writeStaged(tp, packed_bytes orelse content, .ordered);
+        try self.writeStaged(dir, tp, encoded orelse packed_bytes orelse content, .ordered);
+        const p = if (cached != null) hex[2..] else objectPath(o, &buf);
+        try dir.rename(tp, dir, p, self.io);
+        if (cached == null) {
+            try self.syncDir(shard, .ordered);
+        } else if (self.durability == .strict) {
+            try self.syncDirHandle(dir, .ordered);
+        }
+    }
+
+    pub fn copyRawLocal(self: *Store, from: *Store, o: Oid) !?usize {
+        return self.copyRawLocalCached(from, o, null);
+    }
+
+    pub fn copyRawLocals(self: *Store, from: *Store, ids: []const Oid) !struct { objects: usize, bytes: u64 } {
+        var objects: usize = 0;
+        var bytes: u64 = 0;
+        var shard: ?ObjectShard = null;
+        defer if (shard) |cached| cached.dir.close(self.io);
+        for (ids) |o| {
+            const len = try self.copyRawLocalCached(from, o, &shard) orelse continue;
+            bytes += len;
+            objects += 1;
+        }
+        return .{ .objects = objects, .bytes = bytes };
+    }
+
+    fn copyRawLocalCached(self: *Store, from: *Store, o: Oid, cached: ?*?ObjectShard) !?usize {
+        if (self.has(o)) return null;
+        const raw = from.readStoredObject(o) catch return null;
+        defer from.alloc.free(raw);
+        const unpacked = from.unpackFromDisk(raw) catch return null;
+        defer if (unpacked) |data| from.alloc.free(data);
+        const content = unpacked orelse raw;
+        const actual = Oid.ofBytes(content);
+        const reuse_encoded = unpacked != null and raw.len < content.len and self.compressesObjects();
+        if (actual.eql(o) or !self.has(actual)) {
+            try self.writeObject(actual, content, if (reuse_encoded) raw else null, cached);
+        }
+        return content.len;
+    }
+
+    fn readStoredObject(self: *Store, o: Oid) ![]u8 {
+        var buf: [80]u8 = undefined;
         const p = objectPath(o, &buf);
-        try self.root.rename(tp, self.root, p, self.io);
-        try self.syncDir(shard, .ordered);
-        return o;
+        return self.root.readFileAlloc(self.io, p, self.alloc, .unlimited) catch Error.ObjectNotFound;
     }
 
     pub fn readRawLocal(self: *Store, o: Oid) ![]u8 {
-        var buf: [80]u8 = undefined;
-        const p = objectPath(o, &buf);
-        const raw = self.root.readFileAlloc(self.io, p, self.alloc, .unlimited) catch
-            return Error.ObjectNotFound;
-        return self.unpackFromDisk(raw);
+        const raw = try self.readStoredObject(o);
+        errdefer self.alloc.free(raw);
+        if (try self.unpackFromDisk(raw)) |unpacked| {
+            self.alloc.free(raw);
+            return unpacked;
+        }
+        return raw;
+    }
+
+    pub fn importStoredRaw(self: *Store, stored: []const u8) !usize {
+        const unpacked = try self.unpackFromDisk(stored);
+        defer if (unpacked) |raw| self.alloc.free(raw);
+        const content = unpacked orelse stored;
+        _ = try self.writeRaw(content);
+        return content.len;
+    }
+
+    pub fn decodeStoredRaw(self: *Store, stored: []const u8) ![]u8 {
+        return (try self.unpackFromDisk(stored)) orelse self.alloc.dupe(u8, stored);
     }
 
     /// Read raw content by Oid. Caller frees. Errors `ObjectNotFound`.
@@ -359,17 +463,82 @@ pub const Store = struct {
     /// Chunk `data` with FastCDC, store each chunk, and store a Blob manifest.
     /// Returns the Blob Oid. Unchanged regions of a re-stored file dedup for free.
     pub fn writeFileContent(self: *Store, data: []const u8) !Oid {
+        return self.fileContentOid(data, true);
+    }
+
+    pub fn hashFileContent(self: *Store, data: []const u8) !Oid {
+        return self.fileContentOid(data, false);
+    }
+
+    pub fn fileContentFromPath(self: *Store, dir: std.Io.Dir, path: []const u8, size_hint: u64, comptime persist: bool) !Oid {
+        const cfg: cdc.Config = .{};
+        const buffer_size = 2 * cfg.max_size;
+        if (size_hint <= buffer_size) {
+            const bytes = try dir.readFileAlloc(self.io, path, self.alloc, .unlimited);
+            defer self.alloc.free(bytes);
+            return self.fileContentOid(bytes, persist);
+        }
+
+        const file = try dir.openFile(self.io, path, .{ .allow_directory = false });
+        defer file.close(self.io);
+        const buffer = try self.alloc.alloc(u8, buffer_size);
+        defer self.alloc.free(buffer);
+        var reader = file.reader(self.io, buffer);
+        var chunks: std.ArrayList(Oid) = .empty;
+        defer chunks.deinit(self.alloc);
+        var total: usize = 0;
+        const gear = self.gearTable();
+
+        while (true) {
+            const eof = reached_end: {
+                reader.interface.fill(cfg.max_size) catch |err| switch (err) {
+                    error.EndOfStream => break :reached_end true,
+                    error.ReadFailed => return reader.err orelse err,
+                };
+                break :reached_end false;
+            };
+            const bytes = reader.interface.buffered();
+            var chunker = cdc.Chunker.initWith(bytes, cfg, gear);
+            while (eof or bytes.len - chunker.pos >= cfg.max_size) {
+                const chunk = chunker.next() orelse break;
+                const data = bytes[chunk.offset..][0..chunk.len];
+                const id = if (persist) try self.writeRaw(data) else Oid.ofBytes(data);
+                try chunks.append(self.alloc, id);
+            }
+            total += chunker.pos;
+            if (eof) break;
+            reader.interface.toss(chunker.pos);
+        }
+        return self.manifestOid(total, chunks.items, persist);
+    }
+
+    fn fileContentOid(self: *Store, data: []const u8, comptime persist: bool) !Oid {
+        const cfg: cdc.Config = .{};
+        if (data.len <= cfg.min_size) {
+            var chunk: [1]Oid = undefined;
+            if (data.len != 0) chunk[0] = if (persist) try self.writeRaw(data) else Oid.ofBytes(data);
+            const blob: object.Blob = .{ .total_size = data.len, .chunks = chunk[0..@intFromBool(data.len != 0)] };
+            var buffer: [object.Blob.single_chunk_encoded_len]u8 = undefined;
+            const encoded = blob.encodeInto(&buffer);
+            return if (persist) self.writeRaw(encoded) else Oid.ofBytes(encoded);
+        }
+
         var chunk_oids: std.ArrayList(Oid) = .empty;
         defer chunk_oids.deinit(self.alloc);
-        var chunker = cdc.Chunker.initWith(data, .{}, self.gearTable());
+        var chunker = cdc.Chunker.initWith(data, cfg, self.gearTable());
         while (chunker.next()) |ch| {
-            const co = try self.writeRaw(data[ch.offset..][0..ch.len]);
+            const bytes = data[ch.offset..][0..ch.len];
+            const co = if (persist) try self.writeRaw(bytes) else Oid.ofBytes(bytes);
             try chunk_oids.append(self.alloc, co);
         }
-        const blob = object.Blob{ .total_size = data.len, .chunks = chunk_oids.items };
+        return self.manifestOid(data.len, chunk_oids.items, persist);
+    }
+
+    fn manifestOid(self: *Store, size: usize, chunks: []const Oid, comptime persist: bool) !Oid {
+        const blob = object.Blob{ .total_size = size, .chunks = chunks };
         const enc = try blob.encode(self.alloc);
         defer self.alloc.free(enc);
-        return self.writeRaw(enc);
+        return if (persist) self.writeRaw(enc) else Oid.ofBytes(enc);
     }
 
     /// Reassemble a file's bytes from its Blob Oid. Caller frees.
@@ -379,6 +548,7 @@ pub const Store = struct {
         const blob = try object.Blob.decode(self.alloc, enc);
         defer self.alloc.free(blob.chunks);
         if (self.thin) try lazy.ensureChunks(self, blob.chunks, null);
+        if (blob.chunks.len == 1) return self.readRaw(blob.chunks[0]);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.alloc);
         for (blob.chunks) |co| {
@@ -419,7 +589,7 @@ pub const Store = struct {
         var namebuf: [64]u8 = undefined;
         const tp = try tempName(self.io, &namebuf);
         errdefer self.root.deleteFile(self.io, tp) catch {};
-        try self.writeStaged(tp, data, .full);
+        try self.writeStaged(self.root, tp, data, .full);
         try self.root.rename(tp, self.root, sub_path, self.io);
         // A ref naming objects that did not survive the crash is the one loss
         // nothing can repair, so publishing a name is where the full barrier is
@@ -433,10 +603,14 @@ pub const Store = struct {
         const data = self.root.readFileAlloc(self.io, "HEAD", self.alloc, .unlimited) catch
             return Error.RefNotFound;
         defer self.alloc.free(data);
+        return self.alloc.dupe(u8, try parseHeadBranch(data));
+    }
+
+    pub fn parseHeadBranch(data: []const u8) ![]const u8 {
         const trimmed = std.mem.trimEnd(u8, data, "\n");
         const prefix = "ref: refs/heads/";
         if (!std.mem.startsWith(u8, trimmed, prefix)) return Error.InvalidRef;
-        return self.alloc.dupe(u8, trimmed[prefix.len..]);
+        return trimmed[prefix.len..];
     }
 
     pub fn setHeadBranch(self: *Store, name: []const u8) !void {
@@ -452,6 +626,10 @@ pub const Store = struct {
         const data = self.root.readFileAlloc(self.io, p, self.alloc, .unlimited) catch
             return Error.RefNotFound;
         defer self.alloc.free(data);
+        return parseRef(data);
+    }
+
+    pub fn parseRef(data: []const u8) !Oid {
         const trimmed = std.mem.trimEnd(u8, data, "\n \t");
         return Oid.fromHex(trimmed) catch Error.InvalidRef;
     }
@@ -482,6 +660,40 @@ fn tmpStore(io: std.Io, alloc: std.mem.Allocator, td: *std.Io.Dir) !Store {
     return Store.init(io, alloc, td.*);
 }
 
+test "discover keeps the nearest repo and closes the directories it opens" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var outer = try tmpStore(io, alloc, &tmp.dir);
+    defer outer.deinit();
+
+    var inner_dir = try tmp.dir.createDirPathOpen(io, "inner", .{});
+    defer inner_dir.close(io);
+    var inner = try Store.init(io, alloc, inner_dir);
+    defer inner.deinit();
+    try inner.setHeadBranch("nearest");
+
+    var nested = try inner_dir.createDirPathOpen(io, "sub/deep", .{});
+    defer nested.close(io);
+    const first = try inner_dir.openFile(io, ".sdt/HEAD", .{});
+    const reusable = first.handle;
+    first.close(io);
+
+    for (0..8) |_| {
+        var found = try Store.discover(io, alloc, nested);
+        defer found.deinit();
+        const branch = try found.headBranch();
+        defer alloc.free(branch);
+        try testing.expectEqualStrings("nearest", branch);
+    }
+
+    try nested.access(io, ".", .{});
+    const next = try inner_dir.openFile(io, ".sdt/HEAD", .{});
+    defer next.close(io);
+    if (builtin.os.tag == .macos or builtin.os.tag == .linux) try testing.expectEqual(reusable, next.handle);
+}
+
 test "strict durability syncs the directory that publishes an object" {
     const io = std.testing.io;
     const alloc = testing.allocator;
@@ -508,10 +720,66 @@ test "raw write is content-addressed and idempotent" {
     const b = try store.writeRaw("hello");
     try testing.expect(a.eql(b));
     try testing.expect(store.has(a));
+    try store.writeRawMatching(a, "hello");
+    try testing.expectError(Store.Error.ObjectIdMismatch, store.writeRawMatching(a, "wrong"));
+    try testing.expect(!store.has(Oid.ofBytes("wrong")));
 
     const got = try store.readRaw(a);
     defer alloc.free(got);
     try testing.expectEqualStrings("hello", got);
+}
+
+test "small and empty content hash without allocating and keep their manifest ids" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+    var hash_store = store;
+    hash_store.alloc = testing.failing_allocator;
+    const boundary = try alloc.alloc(u8, (cdc.Config{}).min_size);
+    defer alloc.free(boundary);
+    @memset(boundary, 'a');
+
+    for ([_][]const u8{ "", "abc", boundary }) |data| {
+        const chunk = Oid.ofBytes(data);
+        const blob: object.Blob = .{ .total_size = data.len, .chunks = if (data.len == 0) &.{} else &.{chunk} };
+        const expected = try blob.encode(alloc);
+        defer alloc.free(expected);
+        const mark = try hash_store.hashFileContent(data);
+        try testing.expect(mark.eql(Oid.ofBytes(expected)));
+        try testing.expect(mark.eql(try store.writeFileContent(data)));
+        const back = try store.readFileContent(mark);
+        defer alloc.free(back);
+        try testing.expectEqualSlices(u8, data, back);
+    }
+}
+
+test "streamed file content preserves chunk manifests across refills" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const data = try alloc.alloc(u8, 9 * 1024 * 1024 + 17);
+    defer alloc.free(data);
+    var random = std.Random.DefaultPrng.init(52);
+    const stride = 1024 * 1024;
+    random.random().bytes(data[0..stride]);
+    for (1..9) |i| @memcpy(data[i * stride ..][0..stride], data[0..stride]);
+    @memset(data[9 * stride ..], 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "asset", .data = data });
+
+    const expected = try store.hashFileContent(data);
+    try testing.expect(expected.eql(try store.fileContentFromPath(tmp.dir, "asset", data.len, false)));
+    try testing.expect(!store.has(expected));
+    try testing.expect(expected.eql(try store.fileContentFromPath(tmp.dir, "asset", data.len, true)));
+    const restored = try store.readFileContent(expected);
+    defer alloc.free(restored);
+    try testing.expectEqualSlices(u8, data, restored);
 }
 
 test "file content chunk roundtrip + dedup" {
@@ -867,4 +1135,77 @@ test "compressible objects land packed and read back verbatim" {
     const plain_disk = try plain.root.readFileAlloc(io, Store.objectPath(p, &buf), alloc, .unlimited);
     defer alloc.free(plain_disk);
     try testing.expectEqualSlices(u8, other, plain_disk);
+}
+
+test "local object copy keeps packed bytes and honors disabled compression" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var src_dir = std.testing.tmpDir(.{});
+    defer src_dir.cleanup();
+    var dst_dir = std.testing.tmpDir(.{});
+    defer dst_dir.cleanup();
+
+    var from = try Store.init(io, alloc, src_dir.dir);
+    defer from.deinit();
+    var to = try Store.init(io, alloc, dst_dir.dir);
+    defer to.deinit();
+
+    const data = "clone fixture\n" ** 512;
+    const packed_oid = try from.writeRaw(data);
+    const encoded = try from.readStoredObject(packed_oid);
+    defer alloc.free(encoded);
+    try testing.expect(std.mem.startsWith(u8, encoded, packed_magic));
+    const tally = try to.copyRawLocals(&from, &.{ packed_oid, packed_oid });
+    try testing.expectEqual(@as(usize, 1), tally.objects);
+    try testing.expectEqual(@as(u64, data.len), tally.bytes);
+    const copied = try to.readStoredObject(packed_oid);
+    defer alloc.free(copied);
+    try testing.expectEqualSlices(u8, encoded, copied);
+    try testing.expectEqual(null, try to.copyRawLocal(&from, packed_oid));
+
+    to.compress = false;
+    const second = data ++ "uncompressed";
+    const plain_oid = try from.writeRaw(second);
+    try testing.expectEqual(@as(?usize, second.len), try to.copyRawLocal(&from, plain_oid));
+    const plain = try to.readStoredObject(plain_oid);
+    defer alloc.free(plain);
+    try testing.expectEqualStrings(second, plain);
+
+    from.compress = false;
+    to.compress = true;
+    const escaped = packed_magic ++ data;
+    const escaped_oid = try from.writeRaw(escaped);
+    const escaped_disk = try from.readStoredObject(escaped_oid);
+    defer alloc.free(escaped_disk);
+    try testing.expectEqual(escaped.len + packed_header_len, escaped_disk.len);
+    try testing.expectEqual(@as(?usize, escaped.len), try to.copyRawLocal(&from, escaped_oid));
+    const compressed = try to.readStoredObject(escaped_oid);
+    defer alloc.free(compressed);
+    try testing.expect(compressed.len < escaped.len);
+    const restored = try to.readRaw(escaped_oid);
+    defer alloc.free(restored);
+    try testing.expectEqualStrings(escaped, restored);
+}
+
+test "local object batch rejects a symlink in place of a shard" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var src_dir = std.testing.tmpDir(.{});
+    defer src_dir.cleanup();
+    var dst_dir = std.testing.tmpDir(.{});
+    defer dst_dir.cleanup();
+    var from = try Store.init(io, alloc, src_dir.dir);
+    defer from.deinit();
+    var to = try Store.init(io, alloc, dst_dir.dir);
+    defer to.deinit();
+
+    const blob = try from.writeRaw("local clone fixture");
+    var hex_buf: [Oid.len * 2]u8 = undefined;
+    const hex = blob.toHex(&hex_buf);
+    var shard_buf: [16]u8 = undefined;
+    const shard = try std.fmt.bufPrint(&shard_buf, "objects/{s}", .{hex[0..2]});
+    try to.root.symLink(io, "../refs", shard, .{ .is_directory = true });
+    try testing.expectError(error.NotDir, to.copyRawLocals(&from, &.{blob}));
+    try testing.expect(!to.has(blob));
 }

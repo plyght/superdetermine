@@ -14,6 +14,7 @@ pub const Index = struct {
     map: std.StringHashMapUnmanaged(Entry),
     keys: std.heap.ArenaAllocator,
     alloc: std.mem.Allocator,
+    present: bool = false,
 
     pub fn empty(alloc: std.mem.Allocator) Index {
         return .{ .map = .empty, .keys = .init(alloc), .alloc = alloc };
@@ -32,6 +33,14 @@ pub const Index = struct {
             else => return e,
         };
         defer alloc.free(data);
+        self.present = true;
+
+        if (data.len >= 16 * 1024) {
+            const min_entry_bytes = Oid.len * 2 + 8;
+            const row_count = std.mem.countScalar(u8, data, '\n') + @intFromBool(data[data.len - 1] != '\n');
+            const capacity: u32 = @intCast(@min(8192, @min(row_count, data.len / min_entry_bytes)));
+            self.map.ensureTotalCapacity(alloc, capacity) catch {};
+        }
 
         var lines = std.mem.splitScalar(u8, data, '\n');
         while (lines.next()) |line| {
@@ -70,6 +79,19 @@ pub const Index = struct {
             }) catch return error.OutOfMemory;
         }
         try store.writeFileAtomic("index", out.written());
+    }
+
+    pub fn saveIfChanged(self: *Index, store: *Store, prior: *const Index) !void {
+        if (prior.present and self.map.count() == prior.map.count()) {
+            var it = self.map.iterator();
+            while (it.next()) |kv| {
+                const previous = prior.map.get(kv.key_ptr.*) orelse break;
+                const current = kv.value_ptr.*;
+                if (previous.mtime_ns != current.mtime_ns or previous.size != current.size or
+                    previous.inode != current.inode or !previous.blob.eql(current.blob)) break;
+            } else return;
+        }
+        try self.save(store);
     }
 
     /// Returns the cached blob Oid iff a prior entry for `path` matches the

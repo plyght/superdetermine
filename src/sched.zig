@@ -57,6 +57,7 @@ pub const Settings = struct {
     /// Stop grading below this battery percentage on battery power.
     battery_floor: u8 = 30,
     background_import: bool = false,
+    grade_tier: ?verdict.Tier = null,
 };
 
 pub fn settings(store: *Store, alloc: std.mem.Allocator) Settings {
@@ -147,7 +148,7 @@ pub fn importRetryDue(store: *Store) bool {
 /// is treated as "on mains", because failing closed here would silently disable
 /// grading on every machine whose power state we cannot read.
 pub fn powerOk(alloc: std.mem.Allocator, set: Settings) bool {
-    if (builtin.os.tag != .macos) return true;
+    if (builtin.os.tag != .macos or set.battery_floor == 0) return true;
     const out = proc.capture(alloc, &.{ "pmset", "-g", "ps" }, "") catch return true;
     defer out.deinit(alloc);
     if (!out.ok()) return true;
@@ -338,13 +339,16 @@ fn gradeTick(ctx: grade.Context, set: Settings, awake_started: std.Io.Timestamp,
         return;
     }
 
-    const tier: verdict.Tier = if (ctx.set.has(.full)) .full else .fast;
+    const tier = set.grade_tier orelse if (ctx.set.has(.full)) verdict.Tier.full else .fast;
     if (!ctx.set.has(tier)) return;
 
     // Trigger 1, necessary: the head, now that the tree is quiet.
     const head = (try moment.last(store, alloc)) orelse return;
     defer alloc.free(head.branch);
-    const head_v = grade.gradeState(ctx, head, tier) catch return;
+    const head_v = grade.gradeState(ctx, head, tier) catch |err| {
+        if (err == error.NoSpaceLeft or err == error.DiskQuota) out.skipped = "the grading workspace ran out of disk space";
+        return;
+    };
     if (head_v.duration_ms != 0) out.graded += 1;
     if (!head_v.outcome.cacheable()) return;
 
@@ -356,11 +360,14 @@ fn gradeTick(ctx: grade.Context, set: Settings, awake_started: std.Io.Timestamp,
     defer fset.deinit(alloc);
     if (automated and head_v.result == .green and fset.cut != .green) return;
 
-    var ix = try verdict.Index.load(store, alloc);
-    defer ix.deinit();
     const all = try moment.readAll(store, alloc);
     defer moment.freeMoments(alloc, all);
     if (all.len == 0 or !std.mem.eql(u8, &head.id, &all[all.len - 1].id)) return;
+    var ix = if (all.len > 1)
+        try loadGradeIndex(ctx, tier, all)
+    else
+        null;
+    defer if (ix) |*index| index.deinit();
 
     // Commitless flow: a red-to-green transition is a boundary worth keeping,
     // so cut a change there. Every change cut this way is verified by
@@ -368,7 +375,7 @@ fn gradeTick(ctx: grade.Context, set: Settings, awake_started: std.Io.Timestamp,
     // have and never do. Off unless `flow.cut = green`.
     {
         if (head_v.result == .green and fset.cut == .green) {
-            const prev_result = previousResult(ctx, &ix, all, tier, head.full_tree);
+            const prev_result = if (ix) |*index| previousResult(ctx, index, all, tier, head.full_tree) else null;
             if (flow.shouldCut(fset.cut, prev_result, head_v.result)) {
                 const capture_lock = (try tryLock(store)) orelse return;
                 defer capture_lock.release();
@@ -398,8 +405,9 @@ fn gradeTick(ctx: grade.Context, set: Settings, awake_started: std.Io.Timestamp,
         }
     }
 
+    const index = if (ix) |*loaded| loaded else return;
     // Trigger 2, on transition: the head just went red, so find where.
-    if (grade.headState(ctx, all, &ix, tier)) |hs| {
+    if (grade.headState(ctx, all, index, tier)) |hs| {
         if (hs.isTransition()) {
             const b = try grade.bisect(extra, all, hs.prior_green.?, hs.head, tier);
             out.graded += b.runs;
@@ -412,10 +420,26 @@ fn gradeTick(ctx: grade.Context, set: Settings, awake_started: std.Io.Timestamp,
 
     // Trigger 3, opportunistic: spare capacity only, and only the single most
     // informative state available.
-    if (grade.largestUngradedMidpoint(ctx, all, &ix, tier)) |mid| {
+    if (grade.largestUngradedMidpoint(ctx, all, index, tier)) |mid| {
         const v = grade.gradeState(extra, all[mid], tier) catch return;
         if (v.duration_ms != 0) out.graded += 1;
     }
+}
+
+fn loadGradeIndex(ctx: grade.Context, tier: verdict.Tier, moments: []const moment.Moment) !verdict.Index {
+    const store = ctx.store;
+    const alloc = ctx.alloc;
+    const command = verdict.commandHash(ctx.set.command(tier));
+    if (moments.len >= 512) {
+        const info = store.root.statFile(store.io, verdict.log_path, .{}) catch null;
+        if (info != null and info.?.size <= 16 * 1024) {
+            return verdict.Index.loadForCommands(store, alloc, switch (tier) {
+                .fast => .{ .fast = command },
+                .full => .{ .full = command },
+            });
+        }
+    }
+    return verdict.Index.loadForMoments(store, alloc, tier, command, moments);
 }
 
 /// Take one refs-only look at the remote, if it has been long enough.
@@ -664,6 +688,39 @@ pub fn agentStatus(io: std.Io, alloc: std.mem.Allocator, repo_abs: []const u8) !
     return .installed;
 }
 
+pub fn agentLoaded(io: std.Io, alloc: std.mem.Allocator, repo_abs: []const u8) !bool {
+    if (builtin.os.tag != .macos) return false;
+    if (try agentStatus(io, alloc, repo_abs) != .installed) return false;
+    const label = try agentLabel(alloc, repo_abs);
+    defer alloc.free(label);
+    const spec = try std.fmt.allocPrint(alloc, "gui/{d}/{s}", .{ std.c.getuid(), label });
+    defer alloc.free(spec);
+    return launchctlLoaded(io, spec);
+}
+
+fn launchctlLoaded(io: std.Io, spec: []const u8) !bool {
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "launchctl", "print", spec },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    return switch (try child.wait(io)) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
+
+fn agentPlistMatches(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, path: []const u8, body: []const u8) !bool {
+    const existing = dir.readFileAlloc(io, path, alloc, .limited(body.len + 1)) catch |err| switch (err) {
+        error.FileNotFound, error.StreamTooLong => return false,
+        else => return err,
+    };
+    defer alloc.free(existing);
+    return std.mem.eql(u8, existing, body);
+}
+
 /// Does `WatchPaths` actually fire for a change *inside* a watched directory?
 ///
 /// Apple documents the key but not its recursive behaviour, and the whole
@@ -778,17 +835,25 @@ pub fn install(
 
     const body = try agentPlist(alloc, label, gr_abs, repo_abs, set);
     defer alloc.free(body);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = body });
-
     const uid = std.c.getuid();
+    const spec = try std.fmt.allocPrint(alloc, "gui/{d}/{s}", .{ uid, label });
+    defer alloc.free(spec);
+    const matches = try agentPlistMatches(io, alloc, .cwd(), path, body);
+    if (matches and try launchctlLoaded(io, spec)) return;
+
     const target = try std.fmt.allocPrint(alloc, "gui/{d}", .{uid});
     defer alloc.free(target);
+
+    if (!matches) {
+        var plist = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+        defer plist.deinit(io);
+        try plist.file.writeStreamingAll(io, body);
+        try plist.replace(io);
+    }
 
     _ = prune(io, alloc);
 
     // Replace rather than stack: bootout first, ignoring "was not loaded".
-    const spec = try std.fmt.allocPrint(alloc, "gui/{d}/{s}", .{ uid, label });
-    defer alloc.free(spec);
     quietly(alloc, &.{ "launchctl", "bootout", spec });
 
     const out = try proc.capture(alloc, &.{ "launchctl", "bootstrap", target, path }, "");
@@ -915,6 +980,20 @@ pub fn uninstall(io: std.Io, alloc: std.mem.Allocator, repo_abs: []const u8) !vo
 // --- tests ---
 
 const testing = std.testing;
+
+test "unchanged launch agent plist matches exactly" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "agent.plist";
+    const body = "test plist";
+    try testing.expect(!try agentPlistMatches(io, alloc, tmp.dir, name, body));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = body });
+    try testing.expect(try agentPlistMatches(io, alloc, tmp.dir, name, body));
+    try testing.expect(!try agentPlistMatches(io, alloc, tmp.dir, name, "test"));
+    try testing.expect(!try agentPlistMatches(io, alloc, tmp.dir, name, "test list!"));
+}
 
 test "the tick lock is exclusive and non-blocking" {
     const io = std.testing.io;
@@ -1075,6 +1154,39 @@ test "a tick with no checks configured still captures and stays quiet" {
     const r = try tick(&store, work, ctx, .{ .enabled = true, .keyframe_interval = 4 }, .{ .battery_floor = 0 });
     try testing.expect(r.captured);
     try testing.expectEqual(@as(usize, 0), r.graded);
+}
+
+test "a lone green moment can still cut a change" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var work = try tmp.dir.createDirPathOpen(io, "repo", .{ .open_options = .{ .iterate = true } });
+    defer work.close(io);
+    var store = try Store.init(io, alloc, work);
+    defer store.deinit();
+    const scratch = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(scratch);
+    try config.set(&store, "flow.cut", "green");
+    try work.writeFile(io, .{ .sub_path = "a.txt", .data = "passing" });
+
+    const ctx = grade.Context{
+        .store = &store,
+        .work_dir = work,
+        .alloc = alloc,
+        .set = .{ .enabled = true, .full = "true" },
+        .rules = .{},
+        .scratch_parent = scratch,
+    };
+    const result = try tick(&store, work, ctx, .{ .enabled = true }, .{ .battery_floor = 0 });
+    try testing.expect(result.captured);
+    try testing.expect(result.cut);
+    try testing.expectEqual(@as(usize, 1), try moment.count(&store, alloc));
+    const head = (try moment.last(&store, alloc)).?;
+    defer alloc.free(head.branch);
+    const cut = try store.readChange(try store.readRef(head.branch));
+    defer @import("object.zig").freeChange(alloc, cut);
+    try testing.expectEqual(head.full_tree, cut.tree);
 }
 
 test "a tick grades the head and finds a transition boundary" {

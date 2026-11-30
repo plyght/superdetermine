@@ -28,12 +28,12 @@ pub const Error = error{
 pub const State = enum { active, removed };
 
 pub const Entry = struct {
-    id: []u8,
+    id: []const u8,
     state: State,
-    branch: []u8,
+    branch: []const u8,
     baseline: Oid,
-    original_path: []u8,
-    path: []u8,
+    original_path: []const u8,
+    path: []const u8,
 
     pub fn deinit(self: Entry, alloc: std.mem.Allocator) void {
         alloc.free(self.id);
@@ -142,17 +142,20 @@ pub fn register(store: *Store, path: []const u8) !Entry {
     const id = idFor(path, &id_buf);
     var path_buf: [96]u8 = undefined;
     if (store.root.access(store.io, try recordPath(id, &path_buf), .{})) |_| return Error.AlreadyRegistered else |_| {}
-    const branch = try store.headBranch();
+    var child = try openWorktree(store, path);
+    defer child.dir.close(store.io);
+    defer child.store.deinit();
+    const branch = try child.store.headBranch();
     defer store.alloc.free(branch);
-    const baseline = try history.tipOf(store, branch);
-    const entry: Entry = .{
-        .id = try store.alloc.dupe(u8, id),
+    const baseline = try tipOrZero(&child.store, branch);
+    const entry = try dupe(store.alloc, .{
+        .id = id,
         .state = .active,
-        .branch = try store.alloc.dupe(u8, branch),
+        .branch = branch,
         .baseline = baseline,
-        .original_path = try store.alloc.dupe(u8, path),
-        .path = try store.alloc.dupe(u8, path),
-    };
+        .original_path = path,
+        .path = path,
+    });
     errdefer entry.deinit(store.alloc);
     try writeEntry(store, entry);
     return entry;
@@ -293,10 +296,16 @@ pub fn inspect(store: *Store, alloc: std.mem.Allocator, id: []const u8) !Inspect
 }
 
 fn aheadOf(store: *Store, alloc: std.mem.Allocator, tip: Oid, baseline: Oid) !usize {
-    const chain = try history.chainOf(store, alloc, tip);
-    defer alloc.free(chain);
-    const base = history.indexOf(chain, baseline) orelse return chain.len;
-    return chain.len - base - 1;
+    var ahead: usize = 0;
+    var current = tip;
+    while (!current.eql(baseline)) {
+        const change = store.readChange(current) catch return history.Error.NotAChange;
+        defer object.freeChange(alloc, change);
+        ahead += 1;
+        if (change.parents.len == 0) break;
+        current = change.parents[0];
+    }
+    return ahead;
 }
 
 fn importObjects(destination: *Store, source: *Store, alloc: std.mem.Allocator) !usize {
@@ -305,6 +314,11 @@ fn importObjects(destination: *Store, source: *Store, alloc: std.mem.Allocator) 
     var imported: usize = 0;
     for (ids) |id| {
         if (destination.has(id)) continue;
+        if (try destination.copyRawLocal(source, id)) |_| {
+            if (!destination.has(id)) return error.CorruptObject;
+            imported += 1;
+            continue;
+        }
         const raw = try source.readRaw(id);
         defer alloc.free(raw);
         const written = try destination.writeRaw(raw);
@@ -312,6 +326,13 @@ fn importObjects(destination: *Store, source: *Store, alloc: std.mem.Allocator) 
         imported += 1;
     }
     return imported;
+}
+
+fn tipOrZero(store: *Store, branch: []const u8) !Oid {
+    return store.readRef(branch) catch |err| switch (err) {
+        Store.Error.RefNotFound => Oid.zero(),
+        else => return err,
+    };
 }
 
 pub fn mergeWorktree(
@@ -328,7 +349,9 @@ pub fn mergeWorktree(
     if (inspection.dirty()) return Error.WorktreeDirty;
     const child_tip = inspection.tip orelse return Error.NothingToMerge;
     if (child_tip.eql(inspection.entry.baseline)) return Error.NothingToMerge;
-    const destination_prev = store.readRef(destination_branch) catch return history.Error.UnbornBranch;
+    const destination_prev = try tipOrZero(store, destination_branch);
+    if (destination_prev.eql(child_tip)) return Error.NothingToMerge;
+    if (destination_prev.isZero() and !inspection.entry.baseline.isZero()) return history.Error.UnbornBranch;
 
     var child = try openWorktree(store, inspection.entry.path);
     defer child.dir.close(store.io);
@@ -337,7 +360,7 @@ pub fn mergeWorktree(
 
     if (destination_prev.eql(inspection.entry.baseline)) {
         try store.updateRef(destination_branch, child_tip);
-        errdefer store.updateRef(destination_branch, destination_prev) catch {};
+        errdefer oplog.applyRef(store, destination_branch, destination_prev) catch {};
         try oplog.record(store, .{
             .kind = .other,
             .branch = destination_branch,
@@ -578,6 +601,53 @@ test "merge worktree imports objects and is reversible independently of removal"
     try oplog.undo(&store, null);
     try testing.expect((try store.readRef("main")).eql(base));
     try std.Io.Dir.cwd().access(io, child_abs, .{});
+}
+
+test "a worktree created before the first save can be listed and merged into the unborn branch" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var origin = try tmp.dir.createDirPathOpen(io, "origin", .{ .open_options = .{ .iterate = true } });
+    defer origin.close(io);
+    var store = try Store.init(io, alloc, origin);
+    defer store.deinit();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const origin_abs = try std.fs.path.join(alloc, &.{ root, "origin" });
+    defer alloc.free(origin_abs);
+    const child_abs = try std.fs.path.join(alloc, &.{ root, "child" });
+    defer alloc.free(child_abs);
+    const made = try create(&store, origin_abs, child_abs);
+    defer made.deinit(alloc);
+    try testing.expect(made.baseline.isZero());
+    try testing.expect(!store.refExists("main"));
+
+    const listed = try find(&store, alloc, "child");
+    defer listed.deinit(alloc);
+    try testing.expectEqualStrings(made.id, listed.id);
+    try testing.expectError(Error.NothingToMerge, mergeWorktree(&store, alloc, made.id, "main", "T <t@e>", 2));
+
+    var child = try openWorktree(&store, child_abs);
+    defer child.dir.close(io);
+    defer child.store.deinit();
+    const child_tip = try save(child.dir, &child.store, "first save", 3);
+    const inspected = try inspect(&store, alloc, made.id);
+    defer inspected.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), inspected.ahead);
+    try testing.expect(!inspected.dirty());
+
+    const merged = try mergeWorktree(&store, alloc, made.id, "main", "T <t@e>", 4);
+    defer merged.deinit(alloc);
+    try testing.expect(merged.fast_forward);
+    try testing.expect(merged.prev.isZero());
+    try testing.expect((try store.readRef("main")).eql(child_tip));
+    try testing.expectError(Error.NothingToMerge, mergeWorktree(&store, alloc, made.id, "main", "T <t@e>", 5));
+    try oplog.undo(&store, null);
+    try testing.expect(!store.refExists("main"));
+    try oplog.redo(&store, null);
+    try testing.expect((try store.readRef("main")).eql(child_tip));
+    try testing.expect((try child.store.readRef("main")).eql(child_tip));
 }
 
 test "merge worktree refuses dirty files without moving the destination" {

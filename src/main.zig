@@ -205,9 +205,9 @@ const sections = [_]Section{
             },
         },
         .{ .name = "branch", .alias = "b", .args = "[-d name]", .desc = "list branches, or delete one" },
-        .{ .name = "work", .alias = "wt", .args = "<dir>", .desc = "instant copy-on-write worktree" },
-        .{ .name = "work list", .args = "[--all]", .desc = "every worktree, its branch, and what is unsaved" },
-        .{ .name = "work status", .args = "[<dir|name>]", .desc = "one worktree in detail, or all of them" },
+        .{ .name = "work", .alias = "wt", .args = "<dir> [--at <ref>]", .desc = "instant copy-on-write worktree" },
+        .{ .name = "work list", .args = "[--all] [--json]", .desc = "every worktree, its branch, and what is unsaved" },
+        .{ .name = "work status", .args = "[<dir|name>] [--json]", .desc = "one worktree in detail, or all of them" },
         .{ .name = "work merge", .args = "<dir|name>", .desc = "bring a worktree's saved changes back here" },
         .{ .name = "work remove", .args = "<dir|name> [--force]", .desc = "set a worktree aside (refuses unsaved edits)" },
         .{ .name = "work restore", .args = "<dir|name>", .desc = "put a removed worktree back" },
@@ -410,6 +410,9 @@ const sections = [_]Section{
         .{
             .name = "init",
             .desc = "create a superdetermine repo here",
+            .flags = &.{
+                .{ .name = "--no-watch", .desc = "skip registering a background watcher" },
+            },
             .examples = &.{
                 .{ .cmd = "sdt init", .note = "in an existing git repo too; git keeps working" },
                 .{ .cmd = "sdt setup", .note = "then: three questions, including the check to grade with" },
@@ -445,6 +448,7 @@ fn wantsHelp(rest: []const []const u8) bool {
 /// Print one command's usage line. Falls back to the full listing for a name
 /// the table does not carry.
 fn printCommandHelp(w: *std.Io.Writer, cmd: []const u8) !void {
+    if (eq(cmd, "work")) return printWorkUsage(w);
     const e = findEntry(cmd) orelse return printShort(w);
     try w.print("{s}sdt {s}:{s} {s}{s}{s}\n\n", .{ ui.on(.bold), e.name, ui.off(), ui.on(.dim), e.desc, ui.off() });
     try w.print("{s}Usage:{s} sdt {s}", .{ ui.on(.bold), ui.off(), e.name });
@@ -795,7 +799,7 @@ fn run(init: std.process.Init) !void {
             try printUsage(w);
         }
     } else if (eq(cmd, "init")) {
-        try cmdInit(io, alloc, w);
+        try cmdInit(io, alloc, w, !hasFlag(rest, "--no-watch"));
     } else if (eq(cmd, "save")) {
         try cmdSave(io, alloc, w, rest);
     } else if (eq(cmd, "describe")) {
@@ -1078,7 +1082,7 @@ fn shortHex(o: Oid, buf: []u8) []const u8 {
     return buf[0..12];
 }
 
-fn cmdInit(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
+fn cmdInit(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, register_watcher: bool) !void {
     var s = Store.init(io, alloc, std.Io.Dir.cwd()) catch |e| switch (e) {
         Store.Error.RepoExists => {
             try w.writeAll("superdetermine repo already exists here\n");
@@ -1097,7 +1101,7 @@ fn cmdInit(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
     });
 
     try excludeFromColocatedGit(io, alloc, w, std.Io.Dir.cwd());
-    try startCapturing(io, alloc, w);
+    if (register_watcher) try startCapturing(io, alloc, w);
 }
 
 /// Keep the repo dir out of a colocated git repo's eyes.
@@ -3282,27 +3286,24 @@ const conflict_scan_limit = 4 * 1024 * 1024;
 /// split, an amend, a git import, or a bad paste. Bytes on disk are the one
 /// source that is true for all of them, and there is no state to go stale when
 /// the rewrite is undone.
-fn markedTrackedPaths(io: std.Io, alloc: std.mem.Allocator, s: *Store, work: std.Io.Dir) ![][]u8 {
+fn markedTrackedPaths(io: std.Io, alloc: std.mem.Allocator, s: *Store, work: std.Io.Dir, snapshot: *const workspace.StatusSnapshot) ![][]u8 {
     var out: std.ArrayList([]u8) = .empty;
     errdefer {
         for (out.items) |p| alloc.free(p);
         out.deinit(alloc);
     }
 
-    const branch = s.headBranch() catch return out.toOwnedSlice(alloc);
-    defer alloc.free(branch);
-    if (!s.refExists(branch)) return out.toOwnedSlice(alloc);
-    const tip = s.readRef(branch) catch return out.toOwnedSlice(alloc);
-    const change = s.readChange(tip) catch return out.toOwnedSlice(alloc);
-    defer object.freeChange(alloc, change);
-    const tree = s.readTree(change.tree) catch return out.toOwnedSlice(alloc);
-    defer object.freeTree(alloc, tree);
+    const tree = snapshot.tree orelse return out.toOwnedSlice(alloc);
 
     // Every tracked file is looked at, but a file whose bytes have not changed
     // since a scan that found no markers is never read again: the stat cache
     // names the blob it holds, and the clean-blob set answers for that blob.
-    var stat_cache = index.Index.load(s, alloc) catch index.Index.empty(alloc);
-    defer stat_cache.deinit();
+    var disk_index: ?index.Index = null;
+    defer if (disk_index) |*cache| cache.deinit();
+    const stat_cache: *const index.Index = if (snapshot.index) |*cache| cache else load: {
+        disk_index = index.Index.load(s, alloc) catch index.Index.empty(alloc);
+        break :load &disk_index.?;
+    };
     var clean = merge.CleanBlobs.load(s, alloc);
     defer clean.deinit();
     defer clean.save(s);
@@ -3313,10 +3314,7 @@ fn markedTrackedPaths(io: std.Io, alloc: std.mem.Allocator, s: *Store, work: std
         if (st.size > conflict_scan_limit) continue;
         const cached = stat_cache.lookup(e.path, st);
         if (cached) |blob| {
-            if (clean.isClean(blob)) {
-                clean.markClean(blob);
-                continue;
-            }
+            if (clean.keepKnownClean(blob)) continue;
         }
         const data = readWorkFile(io, work, e.path, alloc) catch continue;
         defer alloc.free(data);
@@ -3344,7 +3342,9 @@ fn cmdStatus(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []co
     var work = try openWork(io);
     defer work.close(io);
     try noteSealMigration(io, alloc, w, &s, work);
-    const entries = try workspace.status(&s, work, alloc);
+    var snapshot: workspace.StatusSnapshot = .{};
+    defer snapshot.deinit(s.alloc);
+    const entries = try workspace.statusWithSnapshot(&s, work, alloc, &snapshot);
     defer {
         for (entries) |e| alloc.free(e.path);
         alloc.free(entries);
@@ -3357,7 +3357,7 @@ fn cmdStatus(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []co
     // Safety rule, same reasoning as superposition below: a conflict a merge no
     // longer knows about is still a conflict, and shipping `<<<<<<< ours` is
     // worse than any cost of looking.
-    const marked = try markedTrackedPaths(io, alloc, &s, work);
+    const marked = try markedTrackedPaths(io, alloc, &s, work, &snapshot);
     defer {
         for (marked) |p| alloc.free(p);
         alloc.free(marked);
@@ -4090,23 +4090,25 @@ fn reportWorktreeFailure(w: *std.Io.Writer, e: anyerror) !void {
     try ui.hint(w, "the destination's parent must exist and be writable, and nothing may sit at the destination itself");
 }
 
+fn printWorkUsage(w: *std.Io.Writer) !void {
+    try w.writeAll("usage: sdt work <new-dir> [--at <ref>]\n");
+    try w.writeAll("       sdt work list [--all] [--json]\n");
+    try w.writeAll("       sdt work status [<dir|name>] [--json]\n");
+    try w.writeAll("       sdt work merge <dir|name>\n");
+    try w.writeAll("       sdt work remove <dir|name> [--force]\n");
+    try w.writeAll("       sdt work restore <dir|name>\n");
+    try w.writeAll("\nAlias: sdt wt\n");
+}
+
 fn cmdWork(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []const []const u8) !void {
-    if (rest.len < 1) {
-        try w.writeAll("usage: sdt work <new-dir> [--at <ref>]\n");
-        try w.writeAll("       sdt work list [--all] [--json]\n");
-        try w.writeAll("       sdt work status [<dir|name>] [--json]\n");
-        try w.writeAll("       sdt work merge <dir|name>\n");
-        try w.writeAll("       sdt work remove <dir|name> [--force]\n");
-        try w.writeAll("       sdt work restore <dir|name>\n");
-        return;
-    }
+    if (rest.len == 0) return printWorkUsage(w);
     if (eq(rest[0], "list")) return cmdWorkList(io, alloc, w, rest[1..]);
     if (eq(rest[0], "status")) return cmdWorkStatus(io, alloc, w, rest[1..]);
     if (eq(rest[0], "merge")) return cmdWorkMerge(io, alloc, w, rest[1..]);
     if (eq(rest[0], "remove")) return cmdWorkRemove(io, alloc, w, rest[1..]);
     if (eq(rest[0], "restore")) return cmdWorkRestore(io, alloc, w, rest[1..]);
-    const src_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", alloc);
-    defer alloc.free(src_abs);
+    const cwd_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(cwd_abs);
     const dst = rest[0];
     // dst must not already exist (clonefile requirement).
     if (std.Io.Dir.cwd().access(io, dst, .{})) |_| {
@@ -4116,7 +4118,7 @@ fn cmdWork(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []cons
     const dst_abs = if (std.fs.path.isAbsolute(dst))
         try alloc.dupe(u8, dst)
     else
-        try std.fs.path.join(alloc, &.{ src_abs, dst });
+        try std.fs.path.join(alloc, &.{ cwd_abs, dst });
     defer alloc.free(dst_abs);
 
     // `--at <ref>` is the whole point of forking mid-run: an agent is forty
@@ -4145,7 +4147,7 @@ fn cmdWork(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []cons
             try reportWorktreeFailure(w, e);
             return;
         };
-        registerWorktree(io, alloc, &s, dst_abs);
+        try registerWorktree(io, alloc, w, &s, dst_abs);
         var id_hex: [16]u8 = undefined;
         _ = resolved.target.at.shortId(&id_hex);
         try w.print("worktree at {s}, holding {s}@{s}{s}", .{ dst, ui.on(.cyan), id_hex[0..12], ui.off() });
@@ -4156,26 +4158,36 @@ fn cmdWork(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []cons
         return;
     }
 
+    var native: ?Store = Store.discover(io, alloc, std.Io.Dir.cwd()) catch null;
+    defer if (native) |*s| s.deinit();
+    const src_abs = if (native != null) blk: {
+        var work = try openWork(io);
+        defer work.close(io);
+        break :blk try work.realPathFileAlloc(io, ".", alloc);
+    } else cwd_abs;
+    defer if (native != null) alloc.free(src_abs);
     branches.work(io, src_abs, dst_abs) catch |e| {
         try reportWorktreeFailure(w, e);
         return;
     };
-    if (Store.discover(io, alloc, std.Io.Dir.cwd())) |found| {
-        var s = found;
-        defer s.deinit();
-        registerWorktree(io, alloc, &s, dst_abs);
-    } else |_| {}
+    if (native) |*s| try registerWorktree(io, alloc, w, s, dst_abs);
     try w.print("instant copy-on-write worktree at {s}\n", .{dst});
 }
 
-fn registerWorktree(io: std.Io, alloc: std.mem.Allocator, s: *Store, dst_abs: []const u8) void {
-    const real = std.Io.Dir.cwd().realPathFileAlloc(io, dst_abs, alloc) catch return;
+fn registerWorktree(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, s: *Store, dst_abs: []const u8) !void {
+    const real = try std.Io.Dir.cwd().realPathFileAlloc(io, dst_abs, alloc);
     defer alloc.free(real);
-    const inner = std.fs.path.join(alloc, &.{ real, store.dir_name }) catch return;
+    const inner = try std.fs.path.join(alloc, &.{ real, store.dir_name });
     defer alloc.free(inner);
-    std.Io.Dir.cwd().access(io, inner, .{}) catch return;
-    worktrees.forgetInherited(io, alloc, real) catch {};
-    const entry = worktrees.register(s, real) catch return;
+    std.Io.Dir.cwd().access(io, inner, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    try worktrees.forgetInherited(io, alloc, real);
+    const entry = worktrees.register(s, real) catch |err| {
+        try w.print("worktree created at {s}; registry write failed: {s}\n", .{ real, @errorName(err) });
+        return err;
+    };
     entry.deinit(alloc);
 }
 
@@ -4403,7 +4415,7 @@ fn cmdWorkMerge(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: [
             return;
         },
         worktrees.Error.NothingToMerge => {
-            try w.print("nothing to merge: {s} has saved nothing since it was made\n", .{name});
+            try w.print("nothing to merge: {s} has no new saved changes\n", .{name});
             return;
         },
         worktrees.Error.WorktreeRemoved => {
@@ -5110,7 +5122,7 @@ fn resolveSpec(
     alloc: std.mem.Allocator,
     s: *Store,
     spec: []const u8,
-    ix: *const verdict.Index,
+    ix: ?*const verdict.Index,
     set: checks.Settings,
 ) !revspec.Resolved {
     const ctx = specContext(io, alloc, s, ix, set);
@@ -5133,7 +5145,7 @@ fn specContext(
     io: std.Io,
     alloc: std.mem.Allocator,
     s: *Store,
-    ix: *const verdict.Index,
+    ix: ?*const verdict.Index,
     set: checks.Settings,
 ) revspec.Context {
     return .{
@@ -5152,7 +5164,7 @@ fn failSpec(
     w: *std.Io.Writer,
     s: *Store,
     spec: []const u8,
-    ix: *const verdict.Index,
+    ix: ?*const verdict.Index,
     set: checks.Settings,
     e: anyerror,
 ) noreturn {
@@ -5167,7 +5179,7 @@ fn reportSpec(
     w: *std.Io.Writer,
     s: *Store,
     spec: []const u8,
-    ix: *const verdict.Index,
+    ix: ?*const verdict.Index,
     set: checks.Settings,
     e: anyerror,
 ) !void {
@@ -5226,7 +5238,7 @@ fn resolveSpecOrFail(
     w: *std.Io.Writer,
     s: *Store,
     spec: []const u8,
-    ix: *const verdict.Index,
+    ix: ?*const verdict.Index,
     set: checks.Settings,
 ) revspec.Resolved {
     return resolveSpec(io, alloc, s, spec, ix, set) catch |e|
@@ -5239,7 +5251,7 @@ fn resolveRangeOrFail(
     w: *std.Io.Writer,
     s: *Store,
     spec: []const u8,
-    ix: *const verdict.Index,
+    ix: ?*const verdict.Index,
     set: checks.Settings,
 ) revspec.Range {
     return revspec.resolveRange(specContext(io, alloc, s, ix, set), spec) catch |e|
@@ -5283,8 +5295,18 @@ fn cmdMoments(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []c
     }
     const path_filter = flagValue(rest, "--path", "--path");
 
-    const all = try moment.readAll(&s, alloc);
-    defer moment.freeMoments(alloc, all);
+    var recent_buffer: [20]moment.Moment = undefined;
+    const recent = if (path_filter.len == 0 and limit != 0 and limit <= recent_buffer.len)
+        moment.readRecent(&s, alloc, recent_buffer[0..limit], .requested) catch null
+    else
+        null;
+    if (recent) |items| std.mem.reverse(moment.Moment, items);
+    const all = recent orelse try moment.readAll(&s, alloc);
+    defer if (recent != null) {
+        for (all) |m| alloc.free(m.branch);
+    } else {
+        moment.freeMoments(alloc, all);
+    };
     if (all.len == 0) {
         try w.writeAll("no moments captured yet\n");
         try ui.hint(w, "run `sdt grade --once`, or `sdt watch`, to start capturing");
@@ -5297,6 +5319,7 @@ fn cmdMoments(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []c
     // the same question as "which states differ from the tree I have now".
     var picked: std.ArrayList(moment.Moment) = .empty;
     defer picked.deinit(alloc);
+    var rows: []const moment.Moment = all;
     if (path_filter.len != 0) {
         var prev: ?Oid = null;
         for (all) |m| {
@@ -5312,19 +5335,21 @@ fn cmdMoments(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []c
             try w.print("no captured moment holds a version of {s}\n", .{path_filter});
             return;
         }
-    } else {
-        try picked.appendSlice(alloc, all);
+        rows = picked.items;
     }
+    rows = rows[rows.len - @min(rows.len, limit) ..];
+    if (rows.len == 0) return;
 
     const set = checks.settings(&s, alloc);
     defer set.deinit(alloc);
-    var ix = try verdict.Index.load(&s, alloc);
+    var ix = try verdict.Index.loadForMomentCommands(&s, alloc, .{
+        .fast = verdict.commandHash(set.command(.fast)),
+        .full = verdict.commandHash(set.command(.full)),
+    }, rows);
     defer ix.deinit();
 
     const now_ms = nowMillis(io);
-    const rows = picked.items;
-    const start = if (rows.len > limit) rows.len - limit else 0;
-    for (rows[start..]) |m| {
+    for (rows) |m| {
         try writeMomentRow(w, &ix, set, now_ms, m);
         try w.writeAll("\n");
     }
@@ -5369,6 +5394,25 @@ fn writeMomentRow(
     try w.print("  {s}{s}{s}", .{ ui.on(.dim), m.cause.label(), ui.off() });
 }
 
+fn recentGreen(s: *Store, alloc: std.mem.Allocator, full_command: Oid) ?revspec.Resolved {
+    var buffer: [4]moment.Moment = undefined;
+    const recent = moment.readRecent(s, alloc, &buffer, .tail) catch return null;
+    defer for (recent) |m| alloc.free(m.branch);
+    for (recent) |m| {
+        const v = (verdict.lookupRecentHistorical(s, .{
+            .tree = m.full_tree,
+            .tier = .full,
+            .command = full_command,
+        }) catch null) orelse return null;
+        if (v.result == .green) {
+            var chosen = m;
+            chosen.branch = alloc.dupe(u8, m.branch) catch return null;
+            return .{ .target = .{ .at = chosen }, .verdict = v };
+        }
+    }
+    return null;
+}
+
 fn rewindTo(
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -5384,10 +5428,18 @@ fn rewindTo(
 
     const set = checks.settings(&s, alloc);
     defer set.deinit(alloc);
-    var ix = try verdict.Index.load(&s, alloc);
-    defer ix.deinit();
-
-    const resolved = resolveSpecOrFail(io, alloc, w, &s, spec, &ix, set);
+    const full_command = verdict.commandHash(set.command(.full));
+    const resolved = resolve: {
+        if (eq(spec, "@green")) {
+            if (recentGreen(&s, alloc, full_command)) |r| break :resolve r;
+        }
+        var ix = try verdict.Index.loadForCommands(&s, alloc, .{
+            .fast = verdict.commandHash(set.command(.fast)),
+            .full = full_command,
+        });
+        defer ix.deinit();
+        break :resolve resolveSpecOrFail(io, alloc, w, &s, spec, &ix, set);
+    };
     defer resolved.deinit(alloc);
 
     const target_moment = switch (resolved.target) {
@@ -5644,15 +5696,17 @@ fn startAutoGrading(
     // Apple documents WatchPaths but not whether it fires for a change inside a
     // watched directory, and the whole design rests on that. Measure it here
     // rather than promise it.
-    try w.writeAll("checking that this machine can watch a directory... ");
-    try w.flush();
-    if (!sched.selfTest(io, alloc, 8000)) {
-        try w.print("{s}no{s}\n", .{ ui.on(.yellow), ui.off() });
-        try w.writeAll("automatic grading is not available here\n");
-        try ui.hint(w, "run `sdt watch` in a terminal instead; it does the same work");
-        return false;
+    if (!(sched.agentLoaded(io, alloc, repo_abs) catch false)) {
+        try w.writeAll("checking that this machine can watch a directory... ");
+        try w.flush();
+        if (!sched.selfTest(io, alloc, 8000)) {
+            try w.print("{s}no{s}\n", .{ ui.on(.yellow), ui.off() });
+            try w.writeAll("automatic grading is not available here\n");
+            try ui.hint(w, "run `sdt watch` in a terminal instead; it does the same work");
+            return false;
+        }
+        try w.print("{s}yes{s}\n", .{ ui.on(.green), ui.off() });
     }
-    try w.print("{s}yes{s}\n", .{ ui.on(.green), ui.off() });
 
     sched.install(io, alloc, exe, repo_abs, .{}) catch |e| {
         try w.print("{s}{s}{s} could not install the agent: {s}\n", .{
@@ -5699,7 +5753,7 @@ fn cmdGrade(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
 
     var git_ref: []const u8 = "";
     var git_repo: []const u8 = "";
-    var ref_tier: verdict.Tier = .full;
+    var selected_tier: ?verdict.Tier = null;
     var ref_json = false;
     var automated = false;
     var i: usize = 0;
@@ -5710,9 +5764,9 @@ fn cmdGrade(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
         } else if (eq(a, "--once")) {
             automated = true;
         } else if (eq(a, "--fast")) {
-            ref_tier = .fast;
+            selected_tier = .fast;
         } else if (eq(a, "--full")) {
-            ref_tier = .full;
+            selected_tier = .full;
         } else if (eq(a, "--repo")) {
             i += 1;
             if (i < rest.len) git_repo = rest[i];
@@ -5728,7 +5782,7 @@ fn cmdGrade(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
             work,
             git_ref,
             if (git_repo.len != 0) git_repo else repo_abs,
-            ref_tier,
+            selected_tier orelse .full,
             ref_json,
         );
     }
@@ -5756,9 +5810,11 @@ fn cmdGrade(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
     defer rules.deinit(alloc);
 
     const ctx = gradeContext(alloc, &s, work, set, rules);
-    const r = try sched.tick(&s, work, ctx, momentSettings(&s, alloc), sched.settings(&s, alloc));
+    var tick_settings = sched.settings(&s, alloc);
+    tick_settings.grade_tier = selected_tier;
+    const r = try sched.tick(&s, work, ctx, momentSettings(&s, alloc), tick_settings);
 
-    const tier: verdict.Tier = if (set.has(.full)) .full else .fast;
+    const tier = selected_tier orelse if (set.has(.full)) verdict.Tier.full else .fast;
     var report = grade.Report{
         .status = .ungraded,
         .tier = tier,
@@ -5774,19 +5830,17 @@ fn cmdGrade(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
     } else if (r.skipped == null) {
         if (try moment.last(&s, alloc)) |head| {
             defer alloc.free(head.branch);
-            const inputs = try grade.currentInputs(ctx);
-            defer inputs.deinit(alloc);
-            var ix = try verdict.Index.load(&s, alloc);
-            defer ix.deinit();
-            if (ix.get(.{
+            if (try verdict.lookupHistorical(&s, alloc, .{
                 .tree = head.full_tree,
                 .tier = tier,
                 .command = verdict.commandHash(set.command(tier)),
             })) |v| {
                 report.v = v;
                 report.status = grade.statusOf(v);
+                const inputs = try grade.currentInputs(ctx);
+                defer inputs.deinit(alloc);
+                report.miss = grade.missReason(ctx, v.inputs, inputs) catch null;
             }
-            report.miss = grade.missReason(ctx, head.full_tree, tier, inputs) catch null;
         }
     }
 
@@ -5923,8 +5977,6 @@ fn cmdProbe(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
 
     const set = checks.settings(&s, alloc);
     defer set.deinit(alloc);
-    var ix = try verdict.Index.load(&s, alloc);
-    defer ix.deinit();
 
     const tier: verdict.Tier = if (set.has(.full)) .full else .fast;
     var joined: ?[]u8 = null;
@@ -5940,14 +5992,31 @@ fn cmdProbe(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
         return grade.exit_no_check;
     }
 
-    var cache: ?probe.Cache = null;
+    var cache_key: ?verdict.Key = null;
     if (!rerun) {
         if (set.has(.full) and eq(command, set.full)) {
-            cache = .{ .index = &ix, .tier = .full, .command = verdict.commandHash(set.full) };
+            cache_key = .{ .tree = Oid.zero(), .tier = .full, .command = verdict.commandHash(set.full) };
         } else if (set.has(.fast) and eq(command, set.fast)) {
-            cache = .{ .index = &ix, .tier = .fast, .command = verdict.commandHash(set.fast) };
+            cache_key = .{ .tree = Oid.zero(), .tier = .fast, .command = verdict.commandHash(set.fast) };
         }
     }
+
+    const separator = std.mem.indexOf(u8, spec, "..");
+    const recent_green = if (eq(spec, "@green")) recentGreen(&s, alloc, verdict.commandHash(set.command(.full))) else null;
+    const needs_verdicts = if (separator) |split_at|
+        !as_json or revspec.usesVerdictSelector(spec[0..split_at]) or revspec.usesVerdictSelector(spec[split_at + 2 ..])
+    else
+        recent_green == null and revspec.usesVerdictSelector(spec);
+    const cached_tier = if (cache_key) |key| key.tier else null;
+    var loaded = if (needs_verdicts or (separator != null and cache_key != null))
+        try verdict.Index.loadForCommands(&s, alloc, .{
+            .fast = if (needs_verdicts or cached_tier == .fast) verdict.commandHash(set.command(.fast)) else null,
+            .full = if (needs_verdicts or cached_tier == .full) verdict.commandHash(set.command(.full)) else null,
+        })
+    else
+        null;
+    defer if (loaded) |*loaded_index| loaded_index.deinit();
+    const ix = if (loaded) |*loaded_index| loaded_index else null;
 
     const launch = checks.Launch{
         .nice = set.nice,
@@ -5955,11 +6024,15 @@ fn cmdProbe(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
         .kill_grace_ms = set.kill_grace_ms,
     };
 
-    if (std.mem.indexOf(u8, spec, "..") != null) {
-        return probeRange(io, alloc, w, &s, work, set, &ix, spec, command, launch, cache, jobs, as_json);
+    if (separator != null) {
+        const cache: ?probe.Cache = if (cache_key) |key|
+            .{ .index = ix.?, .tier = key.tier, .command = key.command }
+        else
+            null;
+        return probeRange(io, alloc, w, &s, work, set, ix, spec, command, launch, cache, jobs, as_json);
     }
 
-    const resolved = resolveSpecOrFail(io, alloc, w, &s, spec, &ix, set);
+    const resolved = recent_green orelse resolveSpecOrFail(io, alloc, w, &s, spec, ix, set);
     defer resolved.deinit(alloc);
     const m = switch (resolved.target) {
         .live => {
@@ -5972,8 +6045,15 @@ fn cmdProbe(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
     _ = m.shortId(&id_hex);
     const id = id_hex[0..12];
 
-    if (cache) |c| {
-        if (c.index.get(.{ .tree = m.full_tree, .tier = c.tier, .command = c.command })) |v| {
+    if (cache_key) |key| {
+        const target_key: verdict.Key = .{ .tree = m.full_tree, .tier = key.tier, .command = key.command };
+        const cached = if (recent_green != null and key.tier == .full)
+            recent_green.?.verdict
+        else if (ix) |loaded_index|
+            loaded_index.get(target_key)
+        else
+            try verdict.lookupHistorical(&s, alloc, target_key);
+        if (cached) |v| {
             if (as_json) {
                 try w.writeAll("{\"ref\":");
                 try writeJsonString(w, spec);
@@ -6044,7 +6124,7 @@ fn probeRange(
     s: *Store,
     work: std.Io.Dir,
     set: checks.Settings,
-    ix: *const verdict.Index,
+    ix: ?*const verdict.Index,
     spec: []const u8,
     command: []const u8,
     launch: checks.Launch,
@@ -6183,7 +6263,7 @@ fn probeRange(
     const last = @min(f.after + 1, all.len - 1);
     for (first..last + 1) |i| {
         try w.writeAll(if (i == f.after) "\xe2\x86\x92 " else "  ");
-        try writeMomentRow(w, ix, set, now_ms, all[i]);
+        try writeMomentRow(w, ix.?, set, now_ms, all[i]);
         if (runner.known(i)) |r| {
             if (r.cached) {
                 try w.print("  {s}exit {d}, from the verdict cache{s}", .{ ui.on(.dim), r.exit_code, ui.off() });
@@ -8393,13 +8473,13 @@ fn cloneLocal(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, src: []co
 }
 
 fn cloneServe(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, seed: mesh.Seed, into: []const u8, thin: bool) !void {
-    const head = net.headTcp(io, alloc, seed.host, seed.port) catch {
+    var source = net.ThinCloneSource.connect(io, alloc, seed.host, seed.port) catch {
         try w.print("{s}{s}{s} nothing is serving at {s}:{d}\n", .{ ui.on(.red), ui.cross, ui.off(), seed.host, seed.port });
         try ui.hint(w, "`sdt serve` there first");
         return;
     };
-    defer if (head) |h| alloc.free(h);
-    const branch: []const u8 = head orelse "main";
+    defer source.deinit();
+    const branch = source.branch();
 
     std.Io.Dir.cwd().createDirPath(io, into) catch {};
     var dest = try std.Io.Dir.cwd().openDir(io, into, .{});
@@ -8410,7 +8490,7 @@ fn cloneServe(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, seed: mes
     };
     defer s.deinit();
 
-    _ = net.fetchThinTcp(&s, seed.host, seed.port, branch) catch |e| {
+    _ = source.fetch(&s) catch |e| {
         try w.print("{s}{s}{s} clone failed: {s}\n", .{ ui.on(.red), ui.cross, ui.off(), @errorName(e) });
         return;
     };

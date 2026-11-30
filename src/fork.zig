@@ -95,7 +95,7 @@ fn workAtEntries(
     var dst = try std.Io.Dir.openDirAbsolute(io, dst_abs, .{ .iterate = true });
     defer dst.close(io);
 
-    try checks.reconcile(store, dst, entries);
+    try checks.reconcileScratch(store, dst, entries);
 }
 
 // --- promoting a moment to a branch ---

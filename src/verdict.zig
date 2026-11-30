@@ -207,10 +207,25 @@ pub fn formatLine(alloc: std.mem.Allocator, v: Verdict) ![]u8 {
 }
 
 pub fn parseLine(line: []const u8) !Verdict {
+    return (try parseSelectedLine(line, null)).?;
+}
+
+fn parseSelectedLine(line: []const u8, filter: ?*const CommandFilter) !?Verdict {
     var it = std.mem.splitScalar(u8, line, ' ');
     const tree_s = it.next() orelse return error.InvalidVerdict;
     const tier_s = it.next() orelse return error.InvalidVerdict;
     const cmd_s = it.next() orelse return error.InvalidVerdict;
+    const tier = Tier.fromLabel(tier_s) orelse return error.InvalidVerdict;
+    const command = if (filter) |wanted|
+        wanted.select(tier, cmd_s) orelse return null
+    else
+        Oid.fromHex(cmd_s) catch return error.InvalidVerdict;
+    const tree = Oid.fromHex(tree_s) catch return error.InvalidVerdict;
+    if (filter) |wanted| {
+        if (wanted.trees) |trees| {
+            if (!trees.contains(tree)) return null;
+        }
+    }
     const res_s = it.next() orelse return error.InvalidVerdict;
     const exit_s = it.next() orelse return error.InvalidVerdict;
     const dur_s = it.next() orelse return error.InvalidVerdict;
@@ -229,10 +244,10 @@ pub fn parseLine(line: []const u8) !Verdict {
     const out_s = it.next() orelse "";
 
     const result = enumFromLabel(Result, res_s, .red);
-    return .{
-        .tree = Oid.fromHex(tree_s) catch return error.InvalidVerdict,
-        .tier = Tier.fromLabel(tier_s) orelse return error.InvalidVerdict,
-        .command = Oid.fromHex(cmd_s) catch return error.InvalidVerdict,
+    return Verdict{
+        .tree = tree,
+        .tier = tier,
+        .command = command,
         .result = result,
         .exit_code = std.fmt.parseInt(i32, exit_s, 10) catch return error.InvalidVerdict,
         .duration_ms = std.fmt.parseInt(u32, dur_s, 10) catch 0,
@@ -445,21 +460,80 @@ pub fn lookupFresh(
     now_ms: i64,
     fresh_ms: i64,
 ) !?Verdict {
-    const all = try readAll(store, alloc);
-    defer alloc.free(all);
+    const v = (try lookupLatest(store, alloc, key, true, .all)) orelse return null;
+    return if (isStale(v, now_ms, fresh_ms)) null else v;
+}
 
-    var found: ?Verdict = null;
-    for (all) |v| {
-        if (!v.tree.eql(key.tree)) continue;
-        if (v.tier != key.tier) continue;
-        if (!v.command.eql(key.command)) continue;
-        if (!v.inputs.eql(key.inputs)) continue;
-        found = v;
+pub fn lookupHistorical(store: *Store, alloc: std.mem.Allocator, key: Key) !?Verdict {
+    return lookupLatest(store, alloc, key, false, .all);
+}
+
+pub fn lookupRecentHistorical(store: *Store, key: Key) !?Verdict {
+    return lookupLatest(store, store.alloc, key, false, .recent);
+}
+
+fn lookupLatest(store: *Store, alloc: std.mem.Allocator, key: Key, match_inputs: bool, comptime scope: enum { all, recent }) !?Verdict {
+    const file = store.root.openFile(store.io, log_path, .{}) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+    defer file.close(store.io);
+    var tree_hex: [Oid.len * 2]u8 = undefined;
+    _ = key.tree.toHex(&tree_hex);
+
+    var buf: [if (scope == .recent) 4096 else 64 * 1024]u8 = undefined;
+    var block_size: usize = 4096;
+    var end = try file.length(store.io);
+    while (end != 0) {
+        const len: usize = @intCast(@min(end, block_size));
+        const start = end - len;
+        if (try file.readPositionalAll(store.io, buf[0..len], start) != len) break;
+
+        var rest: usize = len;
+        while (lastNewline(buf[0..rest])) |nl| {
+            if (matchingLine(buf[nl + 1 .. rest], key, &tree_hex, match_inputs)) |v| return v;
+            rest = nl;
+        }
+        if (start == 0) return matchingLine(buf[0..rest], key, &tree_hex, match_inputs);
+        if (scope == .recent) return null;
+        if (rest != len) {
+            end = start + rest;
+        } else if (block_size == buf.len) {
+            break;
+        }
+        block_size = @min(block_size * 2, buf.len);
+    } else return null;
+
+    if (scope == .recent) return null;
+    const data = try applog.readAll(store, alloc, log_path);
+    defer alloc.free(data);
+    var lines = std.mem.splitBackwardsScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (matchingLine(line, key, &tree_hex, match_inputs)) |v| return v;
     }
-    if (found) |v| {
-        if (isStale(v, now_ms, fresh_ms)) return null;
+    return null;
+}
+
+fn lastNewline(bytes: []const u8) ?usize {
+    var tail = bytes.len;
+    if (std.simd.suggestVectorLength(u8)) |width| {
+        const needle: @Vector(width, u8) = @splat('\n');
+        while (tail >= width) {
+            tail -= width;
+            const block: @Vector(width, u8) = bytes[tail..][0..width].*;
+            if (std.simd.lastTrue(block == needle)) |lane| return tail + lane;
+        }
     }
-    return found;
+    return std.mem.findScalarLast(u8, bytes[0..tail], '\n');
+}
+
+fn matchingLine(line: []const u8, key: Key, tree_hex: *const [Oid.len * 2]u8, match_inputs: bool) ?Verdict {
+    if (line.len <= tree_hex.len or line[tree_hex.len] != ' ') return null;
+    if (!std.ascii.eqlIgnoreCase(line[0..tree_hex.len], tree_hex)) return null;
+    const v = parseLine(line) catch return null;
+    if (v.tier != key.tier or !v.command.eql(key.command)) return null;
+    if (match_inputs and !v.inputs.eql(key.inputs)) return null;
+    return v;
 }
 
 /// Whether a green has aged past the window. False whenever no window is set.
@@ -470,6 +544,41 @@ pub fn isStale(v: Verdict, now_ms: i64, fresh_ms: i64) bool {
     return now_ms - v.ran_ms > fresh_ms;
 }
 
+const TreeSet = std.AutoHashMap(Oid, void);
+const Commands = struct { fast: ?Oid = null, full: ?Oid = null };
+
+const CommandFilter = struct {
+    const Command = struct {
+        oid: Oid,
+        hex: [Oid.len * 2]u8,
+
+        fn init(oid_value: Oid) Command {
+            return .{ .oid = oid_value, .hex = std.fmt.bytesToHex(oid_value.bytes, .lower) };
+        }
+    };
+
+    fast: ?Command,
+    full: ?Command,
+    trees: ?*const TreeSet = null,
+
+    fn init(commands: Commands, trees: ?*const TreeSet) CommandFilter {
+        return .{
+            .fast = if (commands.fast) |fast| Command.init(fast) else null,
+            .full = if (commands.full) |full| Command.init(full) else null,
+            .trees = trees,
+        };
+    }
+
+    fn select(self: *const CommandFilter, tier: Tier, command: []const u8) ?Oid {
+        const wanted = switch (tier) {
+            .fast => self.fast,
+            .full => self.full,
+        } orelse return null;
+        if (std.mem.eql(u8, command, &wanted.hex) or std.ascii.eqlIgnoreCase(command, &wanted.hex)) return wanted.oid;
+        return null;
+    }
+};
+
 /// An in-memory index for callers that ask about many trees at once (the
 /// grading policy, `sdt recap`, the moment listing). One pass over the log
 /// instead of one pass per question.
@@ -477,17 +586,85 @@ pub const Index = struct {
     map: std.AutoHashMap([Oid.len + 1 + Oid.len]u8, Verdict),
 
     pub fn load(store: *Store, alloc: std.mem.Allocator) !Index {
+        return loadMatching(store, alloc, null);
+    }
+
+    pub fn loadForCommands(store: *Store, alloc: std.mem.Allocator, commands: Commands) !Index {
+        const filter = CommandFilter.init(commands, null);
+        return loadMatching(store, alloc, &filter);
+    }
+
+    pub fn loadForMoments(store: *Store, alloc: std.mem.Allocator, tier: Tier, command: Oid, moments: []const moment.Moment) !Index {
+        return loadForMomentCommands(store, alloc, switch (tier) {
+            .fast => .{ .fast = command },
+            .full => .{ .full = command },
+        }, moments);
+    }
+
+    pub fn loadForMomentCommands(store: *Store, alloc: std.mem.Allocator, commands: Commands, moments: []const moment.Moment) !Index {
+        var trees = TreeSet.init(alloc);
+        defer trees.deinit();
+        for (moments) |m| try trees.put(m.full_tree, {});
+
+        const filter = CommandFilter.init(commands, &trees);
+        return loadMatching(store, alloc, &filter);
+    }
+
+    fn loadMatching(store: *Store, alloc: std.mem.Allocator, filter: ?*const CommandFilter) !Index {
         var self = Index{ .map = std.AutoHashMap([Oid.len + 1 + Oid.len]u8, Verdict).init(alloc) };
         errdefer self.map.deinit();
 
-        const all = try readAll(store, alloc);
-        defer alloc.free(all);
-        for (all) |v| try self.map.put(keyBytes(.{
-            .tree = v.tree,
-            .tier = v.tier,
-            .command = v.command,
-        }), v);
+        const file = store.root.openFile(store.io, log_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return self,
+            else => return err,
+        };
+        defer file.close(store.io);
+        if (filter) |wanted| {
+            if (wanted.trees) |trees| {
+                if (trees.count() <= 8) {
+                    const tiers: u32 = if (wanted.fast != null and wanted.full != null) 2 else 1;
+                    if (self.loadRecent(store, file, wanted, trees.count() * tiers) catch false) return self;
+                    self.map.clearRetainingCapacity();
+                }
+            }
+        }
+        var buf: [16 * 1024]u8 = undefined;
+        var reader = file.reader(store.io, &buf);
+        var long_line = std.Io.Writer.Allocating.init(alloc);
+        defer long_line.deinit();
+        while (true) {
+            const line = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+                error.ReadFailed => return reader.err orelse err,
+                error.StreamTooLong => block: {
+                    long_line.clearRetainingCapacity();
+                    _ = reader.interface.streamDelimiterEnding(&long_line.writer, '\n') catch |stream_err| switch (stream_err) {
+                        error.ReadFailed => return reader.err orelse stream_err,
+                        error.WriteFailed => return error.OutOfMemory,
+                    };
+                    if (reader.interface.bufferedLen() != 0) reader.interface.toss(1);
+                    break :block long_line.written();
+                },
+            } orelse break;
+            try self.addLine(line, filter);
+        }
         return self;
+    }
+
+    fn loadRecent(self: *Index, store: *Store, file: std.Io.File, filter: *const CommandFilter, key_count: u32) !bool {
+        var buf: [4096]u8 = undefined;
+        const end = try file.length(store.io);
+        const len: usize = @intCast(@min(end, buf.len));
+        const start = end - len;
+        if (try file.readPositionalAll(store.io, buf[0..len], start) != len) return false;
+        const first = if (start == 0) 0 else (std.mem.findScalar(u8, buf[0..len], '\n') orelse return false) + 1;
+        var lines = std.mem.splitScalar(u8, buf[first..len], '\n');
+        while (lines.next()) |line| try self.addLine(line, filter);
+        return start == 0 or self.map.count() == key_count;
+    }
+
+    fn addLine(self: *Index, line: []const u8, filter: ?*const CommandFilter) !void {
+        const v = (parseSelectedLine(line, filter) catch return) orelse return;
+        try self.map.put(keyBytes(.{ .tree = v.tree, .tier = v.tier, .command = v.command }), v);
     }
 
     pub fn deinit(self: *Index) void {
@@ -595,6 +772,41 @@ test "a later record supersedes an earlier one" {
 
     const got = (try lookup(&store, alloc, .{ .tree = tree, .tier = .full, .command = cmd })).?;
     try testing.expectEqual(Result.green, got.result);
+}
+
+test "lookup crosses log blocks and skips malformed records" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("target");
+    const cmd = commandHash("check");
+    var first = sample(tree, .full, cmd, .green);
+    first.inputs = Oid.ofBytes("original inputs");
+    try record(&store, first);
+
+    var later = sample(tree, .full, cmd, .red);
+    later.inputs = Oid.ofBytes("different inputs");
+    try record(&store, later);
+
+    const key: Key = .{ .tree = tree, .tier = .full, .command = cmd, .inputs = first.inputs };
+    try testing.expectEqual(Result.red, (try lookupRecentHistorical(&store, key)).?.result);
+
+    const filler = try formatLine(alloc, sample(Oid.ofBytes("unrelated tree"), .full, cmd, .red));
+    defer alloc.free(filler);
+    var tail: std.ArrayList(u8) = .empty;
+    defer tail.deinit(alloc);
+    for (0..33) |_| try tail.appendSlice(alloc, filler);
+    try applog.append(&store, log_path, tail.items);
+
+    try testing.expectEqual(null, try lookupRecentHistorical(&store, key));
+    try testing.expectEqual(Result.green, (try lookup(&store, alloc, key)).?.result);
+    try testing.expectEqual(Result.red, (try lookupHistorical(&store, alloc, key)).?.result);
+    try applog.append(&store, log_path, &([_]u8{'x'} ** (64 * 1024 + 3)));
+    try testing.expectEqual(Result.green, (try lookup(&store, alloc, key)).?.result);
 }
 
 test "the warrant survives a roundtrip" {
@@ -850,6 +1062,62 @@ test "the outcome survives a roundtrip" {
     try testing.expectEqual(Outcome.fail, got.outcome);
     try testing.expectEqual(@as(i64, 1_700_000_123_456), got.ran_ms);
     try testing.expect(got.inputs.eql(v.inputs));
+}
+
+test "index selects commands by tier and keeps the latest matching record" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("target");
+    const unrelated = Oid.ofBytes("unrelated");
+    const current = commandHash("current");
+    const prior = commandHash("prior");
+    try record(&store, sample(tree, .full, current, .green));
+    try record(&store, sample(tree, .full, prior, .green));
+
+    const legacy = try formatLine(alloc, sample(tree, .full, current, .red));
+    defer alloc.free(legacy);
+    for (legacy[0 .. Oid.len * 2]) |*byte| byte.* = std.ascii.toUpper(byte.*);
+    const start = Oid.len * 2 + " full ".len;
+    for (legacy[start..][0 .. Oid.len * 2]) |*byte| byte.* = std.ascii.toUpper(byte.*);
+    var long_line: std.ArrayList(u8) = .empty;
+    defer long_line.deinit(alloc);
+    try long_line.appendSlice(alloc, legacy[0 .. legacy.len - 1]);
+    try long_line.append(alloc, ' ');
+    try long_line.appendNTimes(alloc, 'x', 16 * 1024);
+    try long_line.append(alloc, '\n');
+    try applog.append(&store, log_path, long_line.items);
+    try record(&store, sample(tree, .fast, prior, .green));
+    try record(&store, sample(unrelated, .full, current, .green));
+
+    var filtered = try Index.loadForCommands(&store, alloc, .{ .full = current, .fast = prior });
+    defer filtered.deinit();
+    try testing.expectEqual(Result.red, filtered.get(.{ .tree = tree, .tier = .full, .command = current }).?.result);
+    try testing.expectEqual(Result.green, filtered.get(.{ .tree = tree, .tier = .fast, .command = prior }).?.result);
+    try testing.expect(filtered.get(.{ .tree = tree, .tier = .full, .command = prior }) == null);
+
+    const moments = [_]moment.Moment{.{
+        .id = @splat(0),
+        .ms = 0,
+        .full_tree = tree,
+        .repr = tree,
+        .kind = .keyframe,
+        .cause = .poll,
+        .branch = "main",
+    }};
+    var scoped = try Index.loadForMoments(&store, alloc, .full, current, &moments);
+    defer scoped.deinit();
+    try testing.expectEqual(@as(u32, 1), scoped.map.count());
+    try testing.expectEqual(Result.red, scoped.get(.{ .tree = tree, .tier = .full, .command = current }).?.result);
+
+    var both = try Index.loadForMomentCommands(&store, alloc, .{ .fast = prior, .full = current }, &moments);
+    defer both.deinit();
+    try testing.expectEqual(@as(u32, 2), both.map.count());
+    try testing.expectEqual(Result.red, both.best(tree, prior, current).?.result);
 }
 
 test "index answers many trees in one pass" {

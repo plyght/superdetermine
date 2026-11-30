@@ -53,15 +53,18 @@ pub const Stats = struct {
     thinned_bytes: u64 = 0,
 };
 
-fn markChunks(store: *Store, marked: *Marked, o: Oid) !void {
+fn markChunks(store: *Store, marked: *Marked, chunks: ?*Marked, o: Oid) !void {
     const raw = store.readRawLocal(o) catch return;
     defer store.alloc.free(raw);
     const blob = object.Blob.decode(store.alloc, raw) catch return;
     defer store.alloc.free(blob.chunks);
-    for (blob.chunks) |c| _ = try marked.getOrPut(c.bytes);
+    for (blob.chunks) |c| {
+        _ = try marked.getOrPut(c.bytes);
+        if (chunks) |set| _ = try set.getOrPut(c.bytes);
+    }
 }
 
-fn markObject(store: *Store, marked: *Marked, root: Oid) !void {
+fn markObject(store: *Store, marked: *Marked, chunks: ?*Marked, root: Oid) !void {
     if (root.isZero()) return;
 
     var stack: std.ArrayList(Oid) = .empty;
@@ -84,18 +87,23 @@ fn markObject(store: *Store, marked: *Marked, root: Oid) !void {
             const tree = try store.readTree(change.tree);
             defer object.freeTree(store.alloc, tree);
             for (tree.entries) |e| {
-                if ((try marked.getOrPut(e.blob.bytes)).found_existing) continue;
-                const raw = store.readRawLocal(e.blob) catch continue;
-                defer store.alloc.free(raw);
-                const blob = object.Blob.decode(store.alloc, raw) catch continue;
-                defer store.alloc.free(blob.chunks);
-                for (blob.chunks) |c| _ = try marked.getOrPut(c.bytes);
+                if ((try marked.getOrPut(e.blob.bytes)).found_existing and
+                    !(if (chunks) |chunk_ids| chunk_ids.contains(e.blob.bytes) else false)) continue;
+                try markChunks(store, marked, chunks, e.blob);
             }
         }
     }
 }
 
 pub fn mark(store: *Store, alloc: std.mem.Allocator, dry_run: bool) !Marked {
+    return markImpl(store, alloc, dry_run, null);
+}
+
+pub fn markWithChunks(store: *Store, alloc: std.mem.Allocator, chunks: *Marked) !Marked {
+    return markImpl(store, alloc, true, chunks);
+}
+
+fn markImpl(store: *Store, alloc: std.mem.Allocator, dry_run: bool, chunks: ?*Marked) !Marked {
     const io = store.io;
     const was_thin = store.thin;
     store.thin = false;
@@ -111,7 +119,7 @@ pub fn mark(store: *Store, alloc: std.mem.Allocator, dry_run: bool) !Marked {
     }
     for (names) |n| {
         const ref = store.readRef(n) catch continue;
-        try markObject(store, &marked, ref);
+        try markObject(store, &marked, chunks, ref);
     }
 
     const records = try oplog.readAll(store, alloc);
@@ -124,13 +132,13 @@ pub fn mark(store: *Store, alloc: std.mem.Allocator, dry_run: bool) !Marked {
 
     for (records) |r| {
         if (r.timestamp < cutoff) continue;
-        try markObject(store, &marked, r.prev);
-        try markObject(store, &marked, r.new);
+        try markObject(store, &marked, chunks, r.prev);
+        try markObject(store, &marked, chunks, r.new);
         const moves = oplog.stackMoves(alloc, r) catch continue;
         defer alloc.free(moves);
         for (moves) |m| {
-            try markObject(store, &marked, m.prev);
-            try markObject(store, &marked, m.new);
+            try markObject(store, &marked, chunks, m.prev);
+            try markObject(store, &marked, chunks, m.new);
         }
     }
 
@@ -145,8 +153,11 @@ pub fn mark(store: *Store, alloc: std.mem.Allocator, dry_run: bool) !Marked {
     const captured = moment.reachableObjects(store, alloc) catch &[_]Oid{};
     defer alloc.free(captured);
     for (captured) |o| {
-        if ((try marked.getOrPut(o.bytes)).found_existing) continue;
-        markChunks(store, &marked, o) catch continue;
+        if ((try marked.getOrPut(o.bytes)).found_existing and
+            !(if (chunks) |chunk_ids| chunk_ids.contains(o.bytes) else false)) continue;
+        markChunks(store, &marked, chunks, o) catch |err| {
+            if (chunks != null) return err;
+        };
     }
 
     const op_heads = opdag.heads(store, alloc) catch &[_]Oid{};
@@ -172,7 +183,7 @@ pub fn mark(store: *Store, alloc: std.mem.Allocator, dry_run: bool) !Marked {
         defer view.deinit(alloc);
         if (op.timestamp < cutoff) continue;
         for (view.refs) |r| {
-            for (r.tips) |t| try markObject(store, &marked, t);
+            for (r.tips) |t| try markObject(store, &marked, chunks, t);
         }
     }
     return marked;
