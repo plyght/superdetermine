@@ -1,0 +1,3574 @@
+e
+    // costs nothing but bytes.
+    if (sweeps.fetchAdd(1, .monotonic) % sweep_interval != sweep_interval - 1) return;
+    if (logLength(store) < sweep_floor) return;
+    trim(store, alloc, nowMillis(store.io), settings(store, alloc)) catch {};
+}
+
+// --- retention ---
+
+/// How many recorded verdicts pass between retention sweeps, counted per
+/// process rather than out of the log, which is the same trade `moment.zig`
+/// makes at `trim_interval`: a sweep is a full read and rewrite, and it only has
+/// to stay off the critical path of every grade. Recording a verdict already
+/// cost a check run, so the interval can be small.
+const sweep_interval: usize = 128;
+
+/// And how big the log has to be before a sweep is worth reading it at all.
+/// Under a few hundred records there is nothing to reclaim that matters, and
+/// leaving small logs alone is also what keeps the trigger from being a second,
+/// quieter retention policy that nobody configured.
+const sweep_floor: u64 = 64 * 1024;
+
+var sweeps: std.atomic.Value(usize) = .init(0);
+
+fn logLength(store: *Store) u64 {
+    const file = store.root.openFile(store.io, log_path, .{}) catch return 0;
+    defer file.close(store.io);
+    return file.length(store.io) catch 0;
+}
+
+pub const Settings = struct {
+    /// Retention window in seconds, applied to greens only.
+    ///
+    /// Ninety days rather than the fortnight moments keep: a moment dropped
+    /// costs a state nobody was going to rewind to, while a verdict dropped
+    /// costs a suite re-run, and a tree that comes back â€” a rewind, a revert, a
+    /// branch picked up again months later â€” should still be answered from the
+    /// log rather than from the CPU.
+    retain_s: i64 = 90 * 24 * 60 * 60,
+    /// The hard bound underneath the window, since reds never age out and
+    /// something has to stop an infinitely long log. Twenty thousand records is
+    /// a few megabytes.
+    max: usize = 20_000,
+};
+
+pub fn settings(store: *Store, alloc: std.mem.Allocator) Settings {
+    var out: Settings = .{};
+    if (config.get(store, alloc, "verdicts.retain")) |maybe| {
+        if (maybe) |v| {
+            defer alloc.free(v);
+            out.retain_s = moment.parseDuration(v, out.retain_s);
+        }
+    } else |_| {}
+    return out;
+}
+
+fn nowMillis(io: std.Io) i64 {
+    return @intCast(@divTrunc(std.Io.Clock.now(.real, io).nanoseconds, 1_000_000));
+}
+
+/// Drop verdicts that can no longer answer anything, in increasing order of what
+/// dropping one costs the user.
+///
+/// First, superseded records. Later records win, so only the newest record for a
+/// full key is ever reachable; every earlier one answers a question that has
+/// already been answered again. Reclaiming those is free â€” no lookup that
+/// succeeded before can miss afterwards.
+///
+/// Then aged-out greens, and only greens, on exactly the reasoning `isStale`
+/// gives for ageing them at lookup: a pass is a measurement that goes off, a red
+/// is a fact about the code. A red is dropped by nothing but the cap.
+///
+/// Survivors keep their record order, so "later records win" reads the same
+/// after a sweep as before it.
+pub fn trim(store: *Store, alloc: std.mem.Allocator, now_ms: i64, set: Settings) !void {
+    const all = try readAll(store, alloc);
+    defer alloc.free(all);
+    if (all.len == 0) return;
+
+    var keep = try alloc.alloc(bool, all.len);
+    defer alloc.free(keep);
+    @memset(keep, false);
+
+    var newest = std.AutoHashMap([Oid.len + 1 + Oid.len + Oid.len]u8, usize).init(alloc);
+    defer newest.deinit();
+    for (all, 0..) |v, i| try newest.put(fullKeyBytes(.{
+        .tree = v.tree,
+        .tier = v.tier,
+        .command = v.command,
+        .inputs = v.inputs,
+    }), i);
+    var it = newest.valueIterator();
+    while (it.next()) |i| keep[i.*] = true;
+
+    const cutoff_ms = now_ms - set.retain_s * 1000;
+    for (all, 0..) |v, i| {
+        if (!keep[i]) continue;
+        if (v.result != .green) continue;
+        // A record with no timestamp cannot be shown to be outside the window,
+        // and dropping it on a guess costs a re-run.
+        if (v.ms == 0) continue;
+        if (v.ms < cutoff_ms) keep[i] = false;
+    }
+
+    var kept: usize = 0;
+    for (keep) |k| {
+        if (k) kept += 1;
+    }
+    if (set.max != 0 and kept > set.max) {
+        var over = kept - set.max;
+        for (keep) |*k| {
+            if (over == 0) break;
+            if (!k.*) continue;
+            k.* = false;
+            over -= 1;
+            kept -= 1;
+        }
+    }
+
+    // Nothing to reclaim, so nothing is rewritten. A sweep that rewrites the log
+    // to exactly what it already said is a window in which a crash can lose a
+    // record for no gain at all.
+    if (kept == all.len) return;
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    for (all, 0..) |v, i| {
+        if (!keep[i]) continue;
+        const line = try formatLine(alloc, v);
+        defer alloc.free(line);
+        try out.appendSlice(alloc, line);
+    }
+    try applog.rewrite(store, log_path, out.items);
+}
+
+/// Every verdict in record order. Malformed lines are skipped. Caller frees.
+pub fn readAll(store: *Store, alloc: std.mem.Allocator) ![]Verdict {
+    const data = try applog.readAll(store, alloc, log_path);
+    defer alloc.free(data);
+
+    var list: std.ArrayList(Verdict) = .empty;
+    errdefer list.deinit(alloc);
+
+    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, data, "\n"), '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const v = parseLine(line) catch continue;
+        try list.append(alloc, v);
+    }
+    return list.toOwnedSlice(alloc);
+}
+
+/// The verdict for a key, or null. Later records win, so a re-grade after a
+/// flaky run supersedes without anyone rewriting history.
+pub fn lookup(store: *Store, alloc: std.mem.Allocator, key: Key) !?Verdict {
+    return lookupFresh(store, alloc, key, 0, 0);
+}
+
+/// `lookup`, plus an age ceiling on greens.
+///
+/// `fresh_ms` of zero is the whole existing behaviour: a pass answers forever.
+/// Above zero a pass older than the window stops answering, and so does one
+/// whose run time was never recorded, because "unknown age" cannot be shown to
+/// be inside any window. Reds are never aged out: re-running them is the job of
+/// an explicit re-grade, not of a clock.
+pub fn lookupFresh(
+    store: *Store,
+    alloc: std.mem.Allocator,
+    key: Key,
+    now_ms: i64,
+    fresh_ms: i64,
+) !?Verdict {
+    const v = (try lookupLatest(store, alloc, key, true, .all)) orelse return null;
+    return if (isStale(v, now_ms, fresh_ms)) null else v;
+}
+
+pub fn lookupHistorical(store: *Store, alloc: std.mem.Allocator, key: Key) !?Verdict {
+    return lookupLatest(store, alloc, key, false, .all);
+}
+
+pub fn lookupRecentHistorical(store: *Store, key: Key) !?Verdict {
+    return lookupLatest(store, store.alloc, key, false, .recent);
+}
+
+fn lookupLatest(store: *Store, alloc: std.mem.Allocator, key: Key, match_inputs: bool, comptime scope: enum { all, recent }) !?Verdict {
+    const file = store.root.openFile(store.io, log_path, .{}) catch |e| switch (e) {
+        error.FileNotFound => return null,
+        else => return e,
+    };
+    defer file.close(store.io);
+    var tree_hex: [Oid.len * 2]u8 = undefined;
+    _ = key.tree.toHex(&tree_hex);
+
+    var buf: [if (scope == .recent) 4096 else 64 * 1024]u8 = undefined;
+    var block_size: usize = 4096;
+    var end = try file.length(store.io);
+    while (end != 0) {
+        const len: usize = @intCast(@min(end, block_size));
+        const start = end - len;
+        if (try file.readPositionalAll(store.io, buf[0..len], start) != len) break;
+
+        var rest: usize = len;
+        while (lastNewline(buf[0..rest])) |nl| {
+            if (matchingLine(buf[nl + 1 .. rest], key, &tree_hex, match_inputs)) |v| return v;
+            rest = nl;
+        }
+        if (start == 0) return matchingLine(buf[0..rest], key, &tree_hex, match_inputs);
+        if (scope == .recent) return null;
+        if (rest != len) {
+            end = start + rest;
+        } else if (block_size == buf.len) {
+            break;
+        }
+        block_size = @min(block_size * 2, buf.len);
+    } else return null;
+
+    if (scope == .recent) return null;
+    const data = try applog.readAll(store, alloc, log_path);
+    defer alloc.free(data);
+    var lines = std.mem.splitBackwardsScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (matchingLine(line, key, &tree_hex, match_inputs)) |v| return v;
+    }
+    return null;
+}
+
+fn lastNewline(bytes: []const u8) ?usize {
+    var tail = bytes.len;
+    if (std.simd.suggestVectorLength(u8)) |width| {
+        const needle: @Vector(width, u8) = @splat('\n');
+        while (tail >= width) {
+            tail -= width;
+            const block: @Vector(width, u8) = bytes[tail..][0..width].*;
+            if (std.simd.lastTrue(block == needle)) |lane| return tail + lane;
+        }
+    }
+    return std.mem.findScalarLast(u8, bytes[0..tail], '\n');
+}
+
+fn matchingLine(line: []const u8, key: Key, tree_hex: *const [Oid.len * 2]u8, match_inputs: bool) ?Verdict {
+    if (line.len <= tree_hex.len or line[tree_hex.len] != ' ') return null;
+    if (!std.ascii.eqlIgnoreCase(line[0..tree_hex.len], tree_hex)) return null;
+    const v = parseLine(line) catch return null;
+    if (v.tier != key.tier or !v.command.eql(key.command)) return null;
+    if (match_inputs and !v.inputs.eql(key.inputs)) return null;
+    return v;
+}
+
+/// Whether a green has aged past the window. False whenever no window is set.
+pub fn isStale(v: Verdict, now_ms: i64, fresh_ms: i64) bool {
+    if (fresh_ms <= 0) return false;
+    if (v.result != .green) return false;
+    if (v.ran_ms == 0) return true;
+    return now_ms - v.ran_ms > fresh_ms;
+}
+
+const TreeSet = std.AutoHashMap(Oid, void);
+const Commands = struct { fast: ?Oid = null, full: ?Oid = null };
+
+const CommandFilter = struct {
+    const Command = struct {
+        oid: Oid,
+        hex: [Oid.len * 2]u8,
+
+        fn init(oid_value: Oid) Command {
+            return .{ .oid = oid_value, .hex = std.fmt.bytesToHex(oid_value.bytes, .lower) };
+        }
+    };
+
+    fast: ?Command,
+    full: ?Command,
+    trees: ?*const TreeSet = null,
+
+    fn init(commands: Commands, trees: ?*const TreeSet) CommandFilter {
+        return .{
+            .fast = if (commands.fast) |fast| Command.init(fast) else null,
+            .full = if (commands.full) |full| Command.init(full) else null,
+            .trees = trees,
+        };
+    }
+
+    fn select(self: *const CommandFilter, tier: Tier, command: []const u8) ?Oid {
+        const wanted = switch (tier) {
+            .fast => self.fast,
+            .full => self.full,
+        } orelse return null;
+        if (std.mem.eql(u8, command, &wanted.hex) or std.ascii.eqlIgnoreCase(command, &wanted.hex)) return wanted.oid;
+        return null;
+    }
+};
+
+/// An in-memory index for callers that ask about many trees at once (the
+/// grading policy, `sdt recap`, the moment listing). One pass over the log
+/// instead of one pass per question.
+pub const Index = struct {
+    map: std.AutoHashMap([Oid.len + 1 + Oid.len]u8, Verdict),
+
+    pub fn load(store: *Store, alloc: std.mem.Allocator) !Index {
+        return loadMatching(store, alloc, null);
+    }
+
+    pub fn loadForCommands(store: *Store, alloc: std.mem.Allocator, commands: Commands) !Index {
+        const filter = CommandFilter.init(commands, null);
+        return loadMatching(store, alloc, &filter);
+    }
+
+    pub fn loadForMoments(store: *Store, alloc: std.mem.Allocator, tier: Tier, command: Oid, moments: []const moment.Moment) !Index {
+        return loadForMomentCommands(store, alloc, switch (tier) {
+            .fast => .{ .fast = command },
+            .full => .{ .full = command },
+        }, moments);
+    }
+
+    pub fn loadForMomentCommands(store: *Store, alloc: std.mem.Allocator, commands: Commands, moments: []const moment.Moment) !Index {
+        var trees = TreeSet.init(alloc);
+        defer trees.deinit();
+        for (moments) |m| try trees.put(m.full_tree, {});
+
+        const filter = CommandFilter.init(commands, &trees);
+        return loadMatching(store, alloc, &filter);
+    }
+
+    fn loadMatching(store: *Store, alloc: std.mem.Allocator, filter: ?*const CommandFilter) !Index {
+        var self = Index{ .map = std.AutoHashMap([Oid.len + 1 + Oid.len]u8, Verdict).init(alloc) };
+        errdefer self.map.deinit();
+
+        const file = store.root.openFile(store.io, log_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return self,
+            else => return err,
+        };
+        defer file.close(store.io);
+        if (filter) |wanted| {
+            if (wanted.trees) |trees| {
+                if (trees.count() <= 8) {
+                    const tiers: u32 = if (wanted.fast != null and wanted.full != null) 2 else 1;
+                    if (self.loadRecent(store, file, wanted, trees.count() * tiers) catch false) return self;
+                    self.map.clearRetainingCapacity();
+                }
+            }
+        }
+        var buf: [16 * 1024]u8 = undefined;
+        var reader = file.reader(store.io, &buf);
+        var long_line = std.Io.Writer.Allocating.init(alloc);
+        defer long_line.deinit();
+        while (true) {
+            const line = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+                error.ReadFailed => return reader.err orelse err,
+                error.StreamTooLong => block: {
+                    long_line.clearRetainingCapacity();
+                    _ = reader.interface.streamDelimiterEnding(&long_line.writer, '\n') catch |stream_err| switch (stream_err) {
+                        error.ReadFailed => return reader.err orelse stream_err,
+                        error.WriteFailed => return error.OutOfMemory,
+                    };
+                    if (reader.interface.bufferedLen() != 0) reader.interface.toss(1);
+                    break :block long_line.written();
+                },
+            } orelse break;
+            try self.addLine(line, filter);
+        }
+        return self;
+    }
+
+    fn loadRecent(self: *Index, store: *Store, file: std.Io.File, filter: *const CommandFilter, key_count: u32) !bool {
+        var buf: [4096]u8 = undefined;
+        const end = try file.length(store.io);
+        const len: usize = @intCast(@min(end, buf.len));
+        const start = end - len;
+        if (try file.readPositionalAll(store.io, buf[0..len], start) != len) return false;
+        const first = if (start == 0) 0 else (std.mem.findScalar(u8, buf[0..len], '\n') orelse return false) + 1;
+        var lines = std.mem.splitScalar(u8, buf[first..len], '\n');
+        while (lines.next()) |line| try self.addLine(line, filter);
+        return start == 0 or self.map.count() == key_count;
+    }
+
+    fn addLine(self: *Index, line: []const u8, filter: ?*const CommandFilter) !void {
+        const v = (parseSelectedLine(line, filter) catch return) orelse return;
+        try self.map.put(keyBytes(.{ .tree = v.tree, .tier = v.tier, .command = v.command }), v);
+    }
+
+    pub fn deinit(self: *Index) void {
+        self.map.deinit();
+    }
+
+    pub fn get(self: *const Index, key: Key) ?Verdict {
+        return self.map.get(keyBytes(key));
+    }
+
+    /// The verdict for a tree at either tier, preferring `full` because it is
+    /// the stronger claim. Callers that must distinguish the two ask directly.
+    pub fn best(self: *const Index, tree: Oid, command_fast: Oid, command_full: Oid) ?Verdict {
+        if (self.get(.{ .tree = tree, .tier = .full, .command = command_full })) |v| return v;
+        return self.get(.{ .tree = tree, .tier = .fast, .command = command_fast });
+    }
+};
+
+/// The memoization key in full, declared inputs included. `keyBytes` is
+/// deliberately the coarser index key; retention has to reason about what a
+/// `lookup` can reach, and a lookup matches inputs too.
+fn fullKeyBytes(key: Key) [Oid.len + 1 + Oid.len + Oid.len]u8 {
+    var out: [Oid.len + 1 + Oid.len + Oid.len]u8 = undefined;
+    @memcpy(out[0 .. Oid.len + 1 + Oid.len], &keyBytes(key));
+    @memcpy(out[Oid.len + 1 + Oid.len ..], &key.inputs.bytes);
+    return out;
+}
+
+fn keyBytes(key: Key) [Oid.len + 1 + Oid.len]u8 {
+    var out: [Oid.len + 1 + Oid.len]u8 = undefined;
+    @memcpy(out[0..Oid.len], &key.tree.bytes);
+    out[Oid.len] = @intFromEnum(key.tier);
+    @memcpy(out[Oid.len + 1 ..], &key.command.bytes);
+    return out;
+}
+
+// --- tests ---
+
+const testing = std.testing;
+
+fn sample(tree: Oid, tier: Tier, cmd: Oid, result: Result) Verdict {
+    return .{
+        .tree = tree,
+        .tier = tier,
+        .command = cmd,
+        .result = result,
+        .exit_code = if (result == .green) 0 else 1,
+        .duration_ms = 1234,
+        .ms = 1_700_000_000_000,
+        .readset = Oid.zero(),
+        .outcome = if (result == .green) .pass else .fail,
+    };
+}
+
+test "record and look up a verdict" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-a");
+    const cmd = commandHash("zig build test");
+    try record(&store, sample(tree, .full, cmd, .green));
+
+    const got = (try lookup(&store, alloc, .{ .tree = tree, .tier = .full, .command = cmd })).?;
+    try testing.expectEqual(Result.green, got.result);
+    try testing.expectEqual(@as(u32, 1234), got.duration_ms);
+
+    // A different tier is a different question with no answer yet.
+    try testing.expect((try lookup(&store, alloc, .{ .tree = tree, .tier = .fast, .command = cmd })) == null);
+}
+
+test "editing the check command invalidates its verdicts" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-a");
+    try record(&store, sample(tree, .full, commandHash("make test"), .green));
+
+    const other = commandHash("make test -j8");
+    try testing.expect((try lookup(&store, alloc, .{ .tree = tree, .tier = .full, .command = other })) == null);
+}
+
+test "a later record supersedes an earlier one" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-a");
+    const cmd = commandHash("pytest");
+    try record(&store, sample(tree, .full, cmd, .red));
+    try record(&store, sample(tree, .full, cmd, .green));
+
+    const got = (try lookup(&store, alloc, .{ .tree = tree, .tier = .full, .command = cmd })).?;
+    try testing.expectEqual(Result.green, got.result);
+}
+
+test "lookup crosses log blocks and skips malformed records" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("target");
+    const cmd = commandHash("check");
+    var first = sample(tree, .full, cmd, .green);
+    first.inputs = Oid.ofBytes("original inputs");
+    try record(&store, first);
+
+    var later = sample(tree, .full, cmd, .red);
+    later.inputs = Oid.ofBytes("different inputs");
+    try record(&store, later);
+
+    const key: Key = .{ .tree = tree, .tier = .full, .command = cmd, .inputs = first.inputs };
+    try testing.expectEqual(Result.red, (try lookupRecentHistorical(&store, key)).?.result);
+
+    const filler = try formatLine(alloc, sample(Oid.ofBytes("unrelated tree"), .full, cmd, .red));
+    defer alloc.free(filler);
+    var tail: std.ArrayList(u8) = .empty;
+    defer tail.deinit(alloc);
+    for (0..33) |_| try tail.appendSlice(alloc, filler);
+    try applog.append(&store, log_path, tail.items);
+
+    try testing.expectEqual(null, try lookupRecentHistorical(&store, key));
+    try testing.expectEqual(Result.green, (try lookup(&store, alloc, key)).?.result);
+    try testing.expectEqual(Result.red, (try lookupHistorical(&store, alloc, key)).?.result);
+    try applog.append(&store, log_path, &([_]u8{'x'} ** (64 * 1024 + 3)));
+    try testing.expectEqual(Result.green, (try lookup(&store, alloc, key)).?.result);
+}
+
+test "the warrant survives a roundtrip" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-w");
+    const cmd = commandHash("bun test");
+    var v = sample(tree, .full, cmd, .green);
+    v.independence = .co_authored;
+    v.relevance_hit = 5;
+    v.relevance_total = 5;
+    v.discrimination = .vacuous;
+    try record(&store, v);
+
+    const got = (try lookup(&store, alloc, .{ .tree = tree, .tier = .full, .command = cmd })).?;
+    try testing.expectEqual(Independence.co_authored, got.independence);
+    try testing.expectEqual(Discrimination.vacuous, got.discrimination);
+    try testing.expectEqual(@as(u16, 5), got.relevance_hit);
+    try testing.expect(got.isGreen());
+    // Green, and hollow. Naming this is the entire point of the warrant.
+    try testing.expect(got.isHollow());
+}
+
+test "an independent discriminating green is not hollow" {
+    const cmd = commandHash("c");
+    var v = sample(Oid.ofBytes("t"), .full, cmd, .green);
+    v.independence = .independent;
+    v.discrimination = .discriminating;
+    try testing.expect(!v.isHollow());
+}
+
+test "a verdict log written before declared inputs still parses" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("legacy-tree");
+    const cmd = commandHash("zig build test");
+    var tree_hex: [Oid.len * 2]u8 = undefined;
+    var cmd_hex: [Oid.len * 2]u8 = undefined;
+    var rs_hex: [Oid.len * 2]u8 = undefined;
+    _ = tree.toHex(&tree_hex);
+    _ = cmd.toHex(&cmd_hex);
+    _ = Oid.zero().toHex(&rs_hex);
+
+    // Exactly the twelve fields the format had before this change.
+    const line = try std.fmt.allocPrint(
+        alloc,
+        "{s} full {s} green 0 4321 1700000000000 {s} independent 3 4 discriminating\n",
+        .{ &tree_hex, &cmd_hex, &rs_hex },
+    );
+    defer alloc.free(line);
+    try applog.append(&store, log_path, line);
+
+    const got = (try lookup(&store, alloc, .{ .tree = tree, .tier = .full, .command = cmd })).?;
+    try testing.expectEqual(Result.green, got.result);
+    try testing.expectEqual(@as(u32, 4321), got.duration_ms);
+    try testing.expectEqual(Independence.independent, got.independence);
+    try testing.expectEqual(Discrimination.discriminating, got.discrimination);
+    // The new fields take the only values that are honest about an old line.
+    try testing.expect(got.inputs.isZero());
+    try testing.expectEqual(@as(i64, 0), got.ran_ms);
+    try testing.expectEqual(Outcome.pass, got.outcome);
+
+    // A legacy red implies a failure, not an infrastructure problem.
+    const red_line = try std.fmt.allocPrint(
+        alloc,
+        "{s} fast {s} red 1 10 1700000000000 {s} unknown 0 0 unknown\n",
+        .{ &tree_hex, &cmd_hex, &rs_hex },
+    );
+    defer alloc.free(red_line);
+    try applog.append(&store, log_path, red_line);
+    const red = (try lookup(&store, alloc, .{ .tree = tree, .tier = .fast, .command = cmd })).?;
+    try testing.expectEqual(Outcome.fail, red.outcome);
+}
+
+test "a repo that declares no inputs keeps byte-identical keys" {
+    const tree = Oid.ofBytes("t");
+    const cmd = commandHash("make");
+    const key = Key{ .tree = tree, .tier = .full, .command = cmd };
+
+    // The default is the zero digest, so nothing about an existing repo's key
+    // moves and every recorded verdict stays addressable.
+    try testing.expect(key.inputs.isZero());
+
+    var expected: [Oid.len + 1 + Oid.len]u8 = undefined;
+    @memcpy(expected[0..Oid.len], &tree.bytes);
+    expected[Oid.len] = @intFromEnum(Tier.full);
+    @memcpy(expected[Oid.len + 1 ..], &cmd.bytes);
+    try testing.expectEqualSlices(u8, &expected, &keyBytes(key));
+
+    // And the index key does not move when inputs are declared: the log is the
+    // historical record, not the memoization decision.
+    var with = key;
+    with.inputs = Oid.ofBytes("some lockfile digest");
+    try testing.expectEqualSlices(u8, &keyBytes(key), &keyBytes(with));
+}
+
+test "a declared input changing is a different key" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-a");
+    const cmd = commandHash("bun test");
+    const before = Oid.ofBytes("lockfile v1");
+
+    var v = sample(tree, .full, cmd, .green);
+    v.inputs = before;
+    try record(&store, v);
+
+    try testing.expect((try lookup(&store, alloc, .{
+        .tree = tree,
+        .tier = .full,
+        .command = cmd,
+        .inputs = before,
+    })) != null);
+
+    // The lockfile moved, so the memoized answer no longer applies.
+    try testing.expect((try lookup(&store, alloc, .{
+        .tree = tree,
+        .tier = .full,
+        .command = cmd,
+        .inputs = Oid.ofBytes("lockfile v2"),
+    })) == null);
+
+    // The log still remembers it happened, which is what the UI reads.
+    var ix = try Index.load(&store, alloc);
+    defer ix.deinit();
+    try testing.expect(ix.get(.{ .tree = tree, .tier = .full, .command = cmd }) != null);
+}
+
+test "a pass stops answering once it is older than the freshness window" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-f");
+    const cmd = commandHash("pytest");
+    const key = Key{ .tree = tree, .tier = .full, .command = cmd };
+    const now: i64 = 1_700_000_000_000;
+
+    var green = sample(tree, .full, cmd, .green);
+    green.ran_ms = now - 10 * std.time.ms_per_min;
+    try record(&store, green);
+
+    // No window configured is the existing behaviour: it answers forever.
+    try testing.expect((try lookupFresh(&store, alloc, key, now, 0)) != null);
+    // Inside the window it still answers.
+    try testing.expect((try lookupFresh(&store, alloc, key, now, 30 * std.time.ms_per_min)) != null);
+    // Past it, it does not.
+    try testing.expect((try lookupFresh(&store, alloc, key, now, 5 * std.time.ms_per_min)) == null);
+
+    // A red is a fact about the code, not a measurement that goes off.
+    const red_tree = Oid.ofBytes("tree-r");
+    var red = sample(red_tree, .full, cmd, .red);
+    red.ran_ms = now - 10 * std.time.ms_per_min;
+    try record(&store, red);
+    try testing.expect((try lookupFresh(&store, alloc, .{
+        .tree = red_tree,
+        .tier = .full,
+        .command = cmd,
+    }, now, std.time.ms_per_min)) != null);
+
+    // A green whose age is unknown cannot be shown to be inside any window.
+    const old_tree = Oid.ofBytes("tree-o");
+    try record(&store, sample(old_tree, .full, cmd, .green));
+    try testing.expect((try lookupFresh(&store, alloc, .{
+        .tree = old_tree,
+        .tier = .full,
+        .command = cmd,
+    }, now, std.time.ms_per_min)) == null);
+}
+
+test "a run that never reached a decision is never recorded" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-k");
+    const cmd = commandHash("zig build test");
+
+    for ([_]Outcome{ .timeout, .@"error", .cancelled }) |o| {
+        var v = sample(tree, .full, cmd, .red);
+        v.outcome = o;
+        try testing.expect(!o.cacheable());
+        try record(&store, v);
+    }
+
+    // Nothing was written, so the next lookup runs the check instead of
+    // serving a red that says only that the machine misbehaved.
+    try testing.expect((try lookup(&store, alloc, .{
+        .tree = tree,
+        .tier = .full,
+        .command = cmd,
+    })) == null);
+
+    var fail = sample(tree, .full, cmd, .red);
+    fail.outcome = .fail;
+    try record(&store, fail);
+    try testing.expect((try lookup(&store, alloc, .{
+        .tree = tree,
+        .tier = .full,
+        .command = cmd,
+    })) != null);
+}
+
+test "the outcome survives a roundtrip" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-x");
+    const cmd = commandHash("x");
+    var v = sample(tree, .full, cmd, .red);
+    v.outcome = .fail;
+    v.inputs = Oid.ofBytes("inputs");
+    v.ran_ms = 1_700_000_123_456;
+    try record(&store, v);
+
+    const got = (try lookup(&store, alloc, .{
+        .tree = tree,
+        .tier = .full,
+        .command = cmd,
+        .inputs = v.inputs,
+    })).?;
+    try testing.expectEqual(Outcome.fail, got.outcome);
+    try testing.expectEqual(@as(i64, 1_700_000_123_456), got.ran_ms);
+    try testing.expect(got.inputs.eql(v.inputs));
+}
+
+test "index selects commands by tier and keeps the latest matching record" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("target");
+    const unrelated = Oid.ofBytes("unrelated");
+    const current = commandHash("current");
+    const prior = commandHash("prior");
+    try record(&store, sample(tree, .full, current, .green));
+    try record(&store, sample(tree, .full, prior, .green));
+
+    const legacy = try formatLine(alloc, sample(tree, .full, current, .red));
+    defer alloc.free(legacy);
+    for (legacy[0 .. Oid.len * 2]) |*byte| byte.* = std.ascii.toUpper(byte.*);
+    const start = Oid.len * 2 + " full ".len;
+    for (legacy[start..][0 .. Oid.len * 2]) |*byte| byte.* = std.ascii.toUpper(byte.*);
+    var long_line: std.ArrayList(u8) = .empty;
+    defer long_line.deinit(alloc);
+    try long_line.appendSlice(alloc, legacy[0 .. legacy.len - 1]);
+    try long_line.append(alloc, ' ');
+    try long_line.appendNTimes(alloc, 'x', 16 * 1024);
+    try long_line.append(alloc, '\n');
+    try applog.append(&store, log_path, long_line.items);
+    try record(&store, sample(tree, .fast, prior, .green));
+    try record(&store, sample(unrelated, .full, current, .green));
+
+    var filtered = try Index.loadForCommands(&store, alloc, .{ .full = current, .fast = prior });
+    defer filtered.deinit();
+    try testing.expectEqual(Result.red, filtered.get(.{ .tree = tree, .tier = .full, .command = current }).?.result);
+    try testing.expectEqual(Result.green, filtered.get(.{ .tree = tree, .tier = .fast, .command = prior }).?.result);
+    try testing.expect(filtered.get(.{ .tree = tree, .tier = .full, .command = prior }) == null);
+
+    const moments = [_]moment.Moment{.{
+        .id = @splat(0),
+        .ms = 0,
+        .full_tree = tree,
+        .repr = tree,
+        .kind = .keyframe,
+        .cause = .poll,
+        .branch = "main",
+    }};
+    var scoped = try Index.loadForMoments(&store, alloc, .full, current, &moments);
+    defer scoped.deinit();
+    try testing.expectEqual(@as(u32, 1), scoped.map.count());
+    try testing.expectEqual(Result.red, scoped.get(.{ .tree = tree, .tier = .full, .command = current }).?.result);
+
+    var both = try Index.loadForMomentCommands(&store, alloc, .{ .fast = prior, .full = current }, &moments);
+    defer both.deinit();
+    try testing.expectEqual(@as(u32, 2), both.map.count());
+    try testing.expectEqual(Result.red, both.best(tree, prior, current).?.result);
+}
+
+test "index answers many trees in one pass" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const cmd = commandHash("check");
+    for (0..50) |i| {
+        const body = try std.fmt.allocPrint(alloc, "tree-{d}", .{i});
+        defer alloc.free(body);
+        try record(&store, sample(Oid.ofBytes(body), .fast, cmd, if (i % 2 == 0) .green else .red));
+    }
+
+    var ix = try Index.load(&store, alloc);
+    defer ix.deinit();
+
+    try testing.expectEqual(Result.green, ix.get(.{
+        .tree = Oid.ofBytes("tree-0"),
+        .tier = .fast,
+        .command = cmd,
+    }).?.result);
+    try testing.expectEqual(Result.red, ix.get(.{
+        .tree = Oid.ofBytes("tree-1"),
+        .tier = .fast,
+        .command = cmd,
+    }).?.result);
+    try testing.expect(ix.get(.{
+        .tree = Oid.ofBytes("tree-999"),
+        .tier = .fast,
+        .command = cmd,
+    }) == null);
+}
+
+test "retention drops superseded records and keeps the answer" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-s");
+    const cmd = commandHash("zig build test");
+    const now: i64 = 1_700_000_000_000;
+
+    // The same question answered five times: only the last answer is reachable.
+    for (0..5) |i| {
+        var v = sample(tree, .full, cmd, if (i == 4) .green else .red);
+        v.ms = now - @as(i64, @intCast(4 - i)) * std.time.ms_per_min;
+        v.exit_code = @intCast(i);
+        try record(&store, v);
+    }
+
+    try trim(&store, alloc, now, .{});
+
+    const all = try readAll(&store, alloc);
+    defer alloc.free(all);
+    try testing.expectEqual(@as(usize, 1), all.len);
+
+    const got = (try lookup(&store, alloc, .{ .tree = tree, .tier = .full, .command = cmd })).?;
+    try testing.expectEqual(Result.green, got.result);
+    try testing.expectEqual(@as(i32, 4), got.exit_code);
+}
+
+test "a superseded record for a different declared input is not the same record" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-i");
+    const cmd = commandHash("bun test");
+    const now: i64 = 1_700_000_000_000;
+
+    var v1 = sample(tree, .full, cmd, .green);
+    v1.inputs = Oid.ofBytes("lockfile v1");
+    v1.ms = now;
+    try record(&store, v1);
+    var v2 = sample(tree, .full, cmd, .green);
+    v2.inputs = Oid.ofBytes("lockfile v2");
+    v2.ms = now;
+    try record(&store, v2);
+
+    try trim(&store, alloc, now, .{});
+
+    // Two keys, two answers. Collapsing them would re-run a check that has
+    // already been run under exactly the environment being asked about.
+    for ([_]Oid{ v1.inputs, v2.inputs }) |in| {
+        try testing.expect((try lookup(&store, alloc, .{
+            .tree = tree,
+            .tier = .full,
+            .command = cmd,
+            .inputs = in,
+        })) != null);
+    }
+}
+
+test "retention ages out a stale green and never ages out a red" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const cmd = commandHash("pytest");
+    const now: i64 = 1_700_000_000_000;
+    const day = std.time.ms_per_day;
+
+    const old_green = Oid.ofBytes("old-green");
+    var a = sample(old_green, .full, cmd, .green);
+    a.ms = now - 100 * day;
+    try record(&store, a);
+
+    const new_green = Oid.ofBytes("new-green");
+    var b = sample(new_green, .full, cmd, .green);
+    b.ms = now - 3 * day;
+    try record(&store, b);
+
+    const old_red = Oid.ofBytes("old-red");
+    var c = sample(old_red, .full, cmd, .red);
+    c.ms = now - 100 * day;
+    try record(&store, c);
+
+    // A green with no timestamp cannot be shown to be outside the window.
+    const undated = Oid.ofBytes("undated");
+    var d = sample(undated, .full, cmd, .green);
+    d.ms = 0;
+    try record(&store, d);
+
+    try trim(&store, alloc, now, .{ .retain_s = 90 * 24 * 60 * 60 });
+
+    try testing.expect((try lookup(&store, alloc, .{ .tree = old_green, .tier = .full, .command = cmd })) == null);
+    try testing.expect((try lookup(&store, alloc, .{ .tree = new_green, .tier = .full, .command = cmd })) != null);
+    // A red is a fact about the code, not a measurement that goes off.
+    try testing.expect((try lookup(&store, alloc, .{ .tree = old_red, .tier = .full, .command = cmd })) != null);
+    try testing.expect((try lookup(&store, alloc, .{ .tree = undated, .tier = .full, .command = cmd })) != null);
+}
+
+test "the count cap keeps the newest verdicts and preserves their order" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const cmd = commandHash("make");
+    const now: i64 = 1_700_000_000_000;
+
+    // Reds, so nothing but the cap can decide what goes.
+    for (0..50) |i| {
+        const body = try std.fmt.allocPrint(alloc, "tree-{d}", .{i});
+        defer alloc.free(body);
+        var v = sample(Oid.ofBytes(body), .fast, cmd, .red);
+        v.ms = now;
+        try record(&store, v);
+    }
+
+    try trim(&store, alloc, now, .{ .max = 10 });
+
+    const all = try readAll(&store, alloc);
+    defer alloc.free(all);
+    try testing.expectEqual(@as(usize, 10), all.len);
+    for (all, 40..) |v, i| {
+        const body = try std.fmt.allocPrint(alloc, "tree-{d}", .{i});
+        defer alloc.free(body);
+        try testing.expect(v.tree.eql(Oid.ofBytes(body)));
+    }
+}
+
+test "a sweep that can reclaim nothing leaves the log alone" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const cmd = commandHash("make");
+    const now: i64 = 1_700_000_000_000;
+    for (0..5) |i| {
+        const body = try std.fmt.allocPrint(alloc, "tree-{d}", .{i});
+        defer alloc.free(body);
+        var v = sample(Oid.ofBytes(body), .fast, cmd, .green);
+        v.ms = now;
+        try record(&store, v);
+    }
+
+    const before = try applog.readAll(&store, alloc, log_path);
+    defer alloc.free(before);
+    try trim(&store, alloc, now, .{});
+    const after = try applog.readAll(&store, alloc, log_path);
+    defer alloc.free(after);
+    try testing.expectEqualStrings(before, after);
+}
+
+test "verdicts.retain configures the window" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    try testing.expectEqual(@as(i64, 90 * 24 * 60 * 60), settings(&store, alloc).retain_s);
+    try config.set(&store, "verdicts.retain", "7d");
+    try testing.expectEqual(@as(i64, 7 * 24 * 60 * 60), settings(&store, alloc).retain_s);
+}
+
+test "recording sweeps the log without anyone asking it to" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const tree = Oid.ofBytes("tree-auto");
+    const cmd = commandHash("zig build test");
+    const now = nowMillis(io);
+
+    // One key, answered over and over: every record but the last is superseded,
+    // so a sweep that fires at all collapses the log to a single line.
+    var i: usize = 0;
+    while (i < 4 * sweep_interval and logLength(&store) < 2 * sweep_floor) : (i += 1) {
+        var v = sample(tree, .full, cmd, .green);
+        v.ms = now;
+        v.exit_code = @intCast(i);
+        try record(&store, v);
+    }
+
+    const all = try readAll(&store, alloc);
+    defer alloc.free(all);
+    try testing.expect(all.len < i);
+
+    // And the answer the log exists to give is the one it still gives.
+    const got = (try lookup(&store, alloc, .{ .tree = tree, .tier = .full, .command = cmd })).?;
+    try testing.expectEqual(@as(i32, @intCast(i - 1)), got.exit_code);
+}
+   ¤  ¬Z      src/warrant.zigconst std = @import("std");
+const oid = @import("oid.zig");
+const object = @import("object.zig");
+const moment = @import("moment.zig");
+const verdict = @import("verdict.zig");
+const readset = @import("readset.zig");
+const attribution = @import("attribution.zig");
+const workspace = @import("workspace.zig");
+const config = @import("config.zig");
+const Store = @import("store.zig").Store;
+const Oid = oid.Oid;
+
+/// Why a bare green is not enough.
+///
+/// An agent that writes both the code and the check has proved only that it
+/// agrees with itself, and a boolean cannot express that. Rather than trust the
+/// boolean or point a model at the diff, a verdict carries a warrant on three
+/// axes that are all deterministic and all cheap:
+///
+///   independence    did one actor author both the code and the check here?
+///   relevance       did the check process actually open the changed files?
+///   discrimination  would the check have failed on the previous tree?
+///
+/// They label, never gate. Nothing here blocks a push or fails a build, because
+/// a signal wired to block becomes a target. And the honest limit: none of this
+/// says whether the design is good. It answers a narrower question well, which
+/// is whether the green in front of you is worth anything.
+/// Which paths belong to the check rather than to the code.
+///
+/// This is a pattern heuristic, not a framework adapter: it matches the naming
+/// conventions that Python, Go, Rust, JavaScript, Zig, Ruby and Java all
+/// independently converged on. It is wrong sometimes, which is why
+/// `checks.test_paths` overrides it and why a wrong answer degrades the
+/// independence axis to `unknown` rather than to a confident lie.
+pub const PathRules = struct {
+    /// Substring patterns; a path matches if any is present. Empty means the
+    /// built-in heuristic applies.
+    custom: []const []const u8 = &.{},
+
+    pub fn deinit(self: PathRules, alloc: std.mem.Allocator) void {
+        for (self.custom) |p| alloc.free(p);
+        if (self.custom.len != 0) alloc.free(self.custom);
+    }
+
+    pub fn isCheckPath(self: PathRules, path: []const u8) bool {
+        if (self.custom.len != 0) {
+            for (self.custom) |pat| {
+                if (std.mem.indexOf(u8, path, pat) != null) return true;
+            }
+            return false;
+        }
+        return builtinIsCheckPath(path);
+    }
+};
+
+fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(a, b);
+}
+
+fn builtinIsCheckPath(path: []const u8) bool {
+    // Any directory component that is a test directory.
+    var it = std.mem.splitScalar(u8, path, '/');
+    var last: []const u8 = "";
+    while (it.next()) |comp| {
+        last = comp;
+        if (eqlIgnoreCase(comp, "test") or eqlIgnoreCase(comp, "tests") or
+            eqlIgnoreCase(comp, "spec") or eqlIgnoreCase(comp, "specs") or
+            eqlIgnoreCase(comp, "__tests__") or eqlIgnoreCase(comp, "testing"))
+        {
+            return true;
+        }
+    }
+
+    // Basename conventions: test_x, x_test.y, x.test.y, x.spec.y, xSpec.y.
+    const base = last;
+    const stem = if (std.mem.indexOfScalar(u8, base, '.')) |i| base[0..i] else base;
+    if (std.mem.startsWith(u8, stem, "test_") or std.mem.startsWith(u8, stem, "Test")) return true;
+    if (std.mem.endsWith(u8, stem, "_test") or std.mem.endsWith(u8, stem, "Test")) return true;
+    if (std.mem.endsWith(u8, stem, "_spec") or std.mem.endsWith(u8, stem, "Spec")) return true;
+    if (std.mem.indexOf(u8, base, ".test.") != null) return true;
+    if (std.mem.indexOf(u8, base, ".spec.") != null) return true;
+    return false;
+}
+
+/// Read `checks.test_paths`, a comma-separated list of substrings.
+pub fn pathRules(store: *Store, alloc: std.mem.Allocator) PathRules {
+    const raw = blk: {
+        if (config.get(store, alloc, "checks.test_paths")) |maybe| {
+            if (maybe) |v| break :blk v;
+        } else |_| {}
+        return .{};
+    };
+    defer alloc.free(raw);
+
+    var list: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t");
+        if (trimmed.len == 0) continue;
+        const dup = alloc.dupe(u8, trimmed) catch continue;
+        list.append(alloc, dup) catch {
+            alloc.free(dup);
+            continue;
+        };
+    }
+    const owned = list.toOwnedSlice(alloc) catch return .{};
+    return .{ .custom = owned };
+}
+
+// --- the span ---
+
+pub const Span = struct {
+    /// Paths whose content differs between the two states, sorted.
+    changed: []const []const u8,
+    /// The subset of `changed` that the path rules call check-side.
+    check_side: []const []const u8,
+    /// The subset of `changed` that is code.
+    code_side: []const []const u8,
+    /// True when a path was added or removed, rather than only edited in place.
+    ///
+    /// This is the negative-dependency guard. A read-set records the files a
+    /// check opened; it cannot record the files a check *looked for and did not
+    /// find*. So an added file can change the answer while intersecting no
+    /// previous read-set at all, and any read-set shortcut must refuse to fire
+    /// when the set of paths itself moved. ccache documents this exact hole and
+    /// accepts it; comparing the path set closes it.
+    paths_changed: bool,
+
+    pub fn deinit(self: Span, alloc: std.mem.Allocator) void {
+        for (self.changed) |p| alloc.free(p);
+        alloc.free(self.changed);
+        alloc.free(self.check_side);
+        alloc.free(self.code_side);
+    }
+};
+
+/// The paths that differ between `base` and `target`. A null base means the
+/// target's whole tree is the span, which is what a first-ever grade sees.
+pub fn spanBetween(
+    store: *Store,
+    alloc: std.mem.Allocator,
+    base: ?[]const object.TreeEntry,
+    target: []const object.TreeEntry,
+    rules: PathRules,
+) !Span {
+    _ = store;
+
+    var changed: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (changed.items) |p| alloc.free(p);
+        changed.deinit(alloc);
+    }
+    var paths_changed = false;
+
+    if (base) |b| {
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < b.len and j < target.len) {
+            switch (std.mem.order(u8, b[i].path, target[j].path)) {
+                .lt => {
+                    try changed.append(alloc, try alloc.dupe(u8, b[i].path));
+                    paths_changed = true;
+                    i += 1;
+                },
+                .gt => {
+                    try changed.append(alloc, try alloc.dupe(u8, target[j].path));
+                    paths_changed = true;
+                    j += 1;
+                },
+                .eq => {
+                    if (!b[i].blob.eql(target[j].blob)) {
+                        try changed.append(alloc, try alloc.dupe(u8, target[j].path));
+                    }
+                    i += 1;
+                    j += 1;
+                },
+            }
+        }
+        while (i < b.len) : (i += 1) {
+            try changed.append(alloc, try alloc.dupe(u8, b[i].path));
+            paths_changed = true;
+        }
+        while (j < target.len) : (j += 1) {
+            try changed.append(alloc, try alloc.dupe(u8, target[j].path));
+            paths_changed = true;
+        }
+    } else {
+        for (target) |e| try changed.append(alloc, try alloc.dupe(u8, e.path));
+        paths_changed = true;
+    }
+
+    const all = try changed.toOwnedSlice(alloc);
+    errdefer {
+        for (all) |p| alloc.free(p);
+        alloc.free(all);
+    }
+
+    var check_side: std.ArrayList([]const u8) = .empty;
+    errdefer check_side.deinit(alloc);
+    var code_side: std.ArrayList([]const u8) = .empty;
+    errdefer code_side.deinit(alloc);
+    for (all) |p| {
+        if (rules.isCheckPath(p)) {
+            try check_side.append(alloc, p);
+        } else {
+            try code_side.append(alloc, p);
+        }
+    }
+
+    return .{
+        .changed = all,
+        .check_side = try check_side.toOwnedSlice(alloc),
+        .code_side = try code_side.toOwnedSlice(alloc),
+        .paths_changed = paths_changed,
+    };
+}
+
+// --- independence ---
+
+/// An actor identity for comparison: an agent's name, or the literal "human".
+fn actorOf(store: *Store, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const rec = (attribution.lastForPath(store, alloc, path) catch return null) orelse return null;
+    defer attribution.freeEntry(alloc, rec);
+    return switch (rec.kind) {
+        .human => alloc.dupe(u8, "human") catch null,
+        .agent => alloc.dupe(u8, if (rec.agent.len != 0) rec.agent else "agent") catch null,
+    };
+}
+
+/// Did the same actor author the code and the check across this span?
+///
+/// Free: `attribution.zig` already recorded who wrote each file. With no
+/// attribution on either side the axis reports `unknown` rather than guessing,
+/// because a wrong confident answer here is exactly the failure the warrant
+/// exists to prevent.
+pub fn independence(store: *Store, alloc: std.mem.Allocator, span: Span) verdict.Independence {
+    if (span.check_side.len == 0 or span.code_side.len == 0) return .unknown;
+
+    var code_actors = std.StringHashMap(void).init(alloc);
+    defer freeKeys(&code_actors, alloc);
+    var check_actors = std.StringHashMap(void).init(alloc);
+    defer freeKeys(&check_actors, alloc);
+
+    for (span.code_side) |p| {
+        const a = actorOf(store, alloc, p) orelse continue;
+        if (code_actors.contains(a)) {
+            alloc.free(a);
+            continue;
+        }
+        code_actors.put(a, {}) catch alloc.free(a);
+    }
+    for (span.check_side) |p| {
+        const a = actorOf(store, alloc, p) orelse continue;
+        if (check_actors.contains(a)) {
+            alloc.free(a);
+            continue;
+        }
+        check_actors.put(a, {}) catch alloc.free(a);
+    }
+
+    if (code_actors.count() == 0 or check_actors.count() == 0) return .unknown;
+
+    // Co-authored exactly when one actor wrote everything on both sides.
+    if (code_actors.count() == 1 and check_actors.count() == 1) {
+        var it = code_actors.keyIterator();
+        const only_code = it.next().?.*;
+        var it2 = check_actors.keyIterator();
+        const only_check = it2.next().?.*;
+        if (std.mem.eql(u8, only_code, only_check)) return .co_authored;
+    }
+    return .independent;
+}
+
+fn freeKeys(map: *std.StringHashMap(void), alloc: std.mem.Allocator) void {
+    var it = map.keyIterator();
+    while (it.next()) |k| alloc.free(k.*);
+    map.deinit();
+}
+
+// --- relevance ---
+
+/// Did the check open the files that changed? A set intersection over the
+/// read-set that layer 2 already recorded, so it costs nothing extra.
+pub fn relevance(rs: ?readset.ReadSet, span: Span) struct { hit: u16, total: u16 } {
+    const set = rs orelse return .{ .hit = 0, .total = 0 };
+    const cov = set.coverage(span.changed);
+    return .{
+        .hit = @intCast(@min(cov.hit, std.math.maxInt(u16))),
+        .total = @intCast(@min(cov.total, std.math.maxInt(u16))),
+    };
+}
+
+// --- discrimination ---
+
+/// The tree that answers "would this check have failed on the previous code?":
+/// the previous state's files, with every check-side path replaced by the
+/// version under test.
+///
+/// This is a cheap approximation of mutation testing. Rather than synthesising
+/// mutants, it uses the one mutant history already handed us, which is also the
+/// only mutant that matters for this change. Free with
+/// `workspace.freeTreeEntries`.
+pub fn hybridEntries(
+    alloc: std.mem.Allocator,
+    previous: []const object.TreeEntry,
+    target: []const object.TreeEntry,
+    rules: PathRules,
+) ![]object.TreeEntry {
+    var out: std.ArrayList(object.TreeEntry) = .empty;
+    errdefer {
+        for (out.items) |e| alloc.free(e.path);
+        out.deinit(alloc);
+    }
+
+    // Previous state's non-check files.
+    for (previous) |e| {
+        if (rules.isCheckPath(e.path)) continue;
+        try out.append(alloc, .{
+            .mode = e.mode,
+            .path = try alloc.dupe(u8, e.path),
+            .blob = e.blob,
+        });
+    }
+    // Target state's check files.
+    for (target) |e| {
+        if (!rules.isCheckPath(e.path)) continue;
+        try out.append(alloc, .{
+            .mode = e.mode,
+            .path = try alloc.dupe(u8, e.path),
+            .blob = e.blob,
+        });
+    }
+
+    const slice = try out.toOwnedSlice(alloc);
+    std.mem.sort(object.TreeEntry, slice, {}, object.Tree.lessThan);
+    return slice;
+}
+
+/// Whether discrimination is worth measuring at all. It costs one run, so it is
+/// only asked when the check itself changed; otherwise the answer is already
+/// implied by the previous state's own verdict and the axis stays `unknown`.
+pub fn shouldMeasureDiscrimination(span: Span) bool {
+    return span.check_side.len != 0;
+}
+
+/// Turn the hybrid run's result into the axis. The hybrid failing means the new
+/// check responds to the change; the hybrid passing means it does not.
+pub fn discriminationFrom(hybrid: verdict.Result) verdict.Discrimination {
+    return switch (hybrid) {
+        .red => .discriminating,
+        .green => .vacuous,
+    };
+}
+
+/// One line rendering of a verdict and its warrant, which is the only form a
+/// green is ever shown in.
+pub fn render(
+    w: *std.Io.Writer,
+    id_hex: []const u8,
+    v: verdict.Verdict,
+) !void {
+    try w.print("@{s}   {s}   {s}   {s}   relevance {d}/{d}   {s}\n", .{
+        id_hex,
+        v.result.label(),
+        v.tier.label(),
+        v.independence.label(),
+        v.relevance_hit,
+        v.relevance_total,
+        v.discrimination.label(),
+    });
+}
+
+// --- tests ---
+
+const testing = std.testing;
+
+test "the built-in heuristic recognises test paths across ecosystems" {
+    const rules = PathRules{};
+    try testing.expect(rules.isCheckPath("tests/test_thing.py"));
+    try testing.expect(rules.isCheckPath("src/foo_test.go"));
+    try testing.expect(rules.isCheckPath("src/components/Button.test.tsx"));
+    try testing.expect(rules.isCheckPath("spec/models/user_spec.rb"));
+    try testing.expect(rules.isCheckPath("__tests__/api.js"));
+    try testing.expect(rules.isCheckPath("src/test/java/AppTest.java"));
+
+    try testing.expect(!rules.isCheckPath("src/main.zig"));
+    try testing.expect(!rules.isCheckPath("README.md"));
+    try testing.expect(!rules.isCheckPath("src/latest.js"));
+    try testing.expect(!rules.isCheckPath("contest/entry.c"));
+}
+
+test "custom path rules replace the heuristic entirely" {
+    const alloc = testing.allocator;
+    const pats = try alloc.alloc([]const u8, 1);
+    pats[0] = try alloc.dupe(u8, "verify/");
+    const rules = PathRules{ .custom = pats };
+    defer rules.deinit(alloc);
+
+    try testing.expect(rules.isCheckPath("verify/a.zig"));
+    // The heuristic no longer applies once an override exists.
+    try testing.expect(!rules.isCheckPath("tests/test_thing.py"));
+}
+
+fn entry(path: []const u8, content: []const u8) object.TreeEntry {
+    return .{ .mode = .regular, .path = path, .blob = Oid.ofBytes(content) };
+}
+
+test "span splits changed paths into code and check sides" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(io, alloc, tmp.dir);
+    defer s.deinit();
+
+    const before = [_]object.TreeEntry{
+        entry("src/a.zig", "old"),
+        entry("src/b.zig", "same"),
+        entry("tests/a_test.zig", "old test"),
+    };
+    const after = [_]object.TreeEntry{
+        entry("src/a.zig", "new"),
+        entry("src/b.zig", "same"),
+        entry("tests/a_test.zig", "new test"),
+    };
+
+    const span = try spanBetween(&s, alloc, &before, &after, .{});
+    defer span.deinit(alloc);
+
+    try testing.expectEqual(@as(usize, 2), span.changed.len);
+    try testing.expectEqual(@as(usize, 1), span.code_side.len);
+    try testing.expectEqual(@as(usize, 1), span.check_side.len);
+    try testing.expectEqualStrings("src/a.zig", span.code_side[0]);
+    try testing.expectEqualStrings("tests/a_test.zig", span.check_side[0]);
+}
+
+test "span with no base is the whole tree" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(io, alloc, tmp.dir);
+    defer s.deinit();
+
+    const after = [_]object.TreeEntry{ entry("a", "1"), entry("b", "2") };
+    const span = try spanBetween(&s, alloc, null, &after, .{});
+    defer span.deinit(alloc);
+    try testing.expectEqual(@as(usize, 2), span.changed.len);
+}
+
+test "span catches additions and deletions, not just edits" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(io, alloc, tmp.dir);
+    defer s.deinit();
+
+    const before = [_]object.TreeEntry{ entry("gone.zig", "x"), entry("kept.zig", "same") };
+    const after = [_]object.TreeEntry{ entry("added.zig", "y"), entry("kept.zig", "same") };
+
+    const span = try spanBetween(&s, alloc, &before, &after, .{});
+    defer span.deinit(alloc);
+    try testing.expectEqual(@as(usize, 2), span.changed.len);
+    try testing.expectEqualStrings("added.zig", span.changed[0]);
+    try testing.expectEqualStrings("gone.zig", span.changed[1]);
+}
+
+test "independence is unknown when only one side changed" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(io, alloc, tmp.dir);
+    defer s.deinit();
+
+    const before = [_]object.TreeEntry{entry("src/a.zig", "old")};
+    const after = [_]object.TreeEntry{entry("src/a.zig", "new")};
+    const span = try spanBetween(&s, alloc, &before, &after, .{});
+    defer span.deinit(alloc);
+
+    try testing.expectEqual(verdict.Independence.unknown, independence(&s, alloc, span));
+}
+
+test "one agent writing both code and check reads as co-authored" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(io, alloc, tmp.dir);
+    defer s.deinit();
+
+    const change = Oid.ofBytes("c1");
+    try attribution.record(&s, change, .{
+        .path = "src/a.zig",
+        .kind = .agent,
+        .confidence = .certain,
+        .agent = "claude-code",
+        .session = "s",
+        .prompt = "p",
+        .timestamp_ms = 1,
+    });
+    try attribution.record(&s, change, .{
+        .path = "tests/a_test.zig",
+        .kind = .agent,
+        .confidence = .certain,
+        .agent = "claude-code",
+        .session = "s",
+        .prompt = "p",
+        .timestamp_ms = 2,
+    });
+
+    const before = [_]object.TreeEntry{ entry("src/a.zig", "old"), entry("tests/a_test.zig", "old") };
+    const after = [_]object.TreeEntry{ entry("src/a.zig", "new"), entry("tests/a_test.zig", "new") };
+    const span = try spanBetween(&s, alloc, &before, &after, .{});
+    defer span.deinit(alloc);
+
+    try testing.expectEqual(verdict.Independence.co_authored, independence(&s, alloc, span));
+}
+
+test "a human check over agent code reads as independent" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(io, alloc, tmp.dir);
+    defer s.deinit();
+
+    const change = Oid.ofBytes("c1");
+    try attribution.record(&s, change, .{
+        .path = "src/a.zig",
+        .kind = .agent,
+        .confidence = .certain,
+        .agent = "claude-code",
+        .session = "s",
+        .prompt = "p",
+        .timestamp_ms = 1,
+    });
+    try attribution.record(&s, change, .{
+        .path = "tests/a_test.zig",
+        .kind = .human,
+        .confidence = .none,
+        .agent = "",
+        .session = "",
+        .prompt = "",
+        .timestamp_ms = 2,
+    });
+
+    const before = [_]object.TreeEntry{ entry("src/a.zig", "old"), entry("tests/a_test.zig", "old") };
+    const after = [_]object.TreeEntry{ entry("src/a.zig", "new"), entry("tests/a_test.zig", "new") };
+    const span = try spanBetween(&s, alloc, &before, &after, .{});
+    defer span.deinit(alloc);
+
+    try testing.expectEqual(verdict.Independence.independent, independence(&s, alloc, span));
+}
+
+test "relevance counts changed paths the check opened" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(io, alloc, tmp.dir);
+    defer s.deinit();
+
+    const before = [_]object.TreeEntry{ entry("src/a.zig", "old"), entry("docs/x.md", "old") };
+    const after = [_]object.TreeEntry{ entry("src/a.zig", "new"), entry("docs/x.md", "new") };
+    const span = try spanBetween(&s, alloc, &before, &after, .{});
+    defer span.deinit(alloc);
+
+    const rs = try readset.build(alloc, &.{ "src/a.zig", "src/unrelated.zig" });
+    defer rs.deinit(alloc);
+
+    const r = relevance(rs, span);
+    try testing.expectEqual(@as(u16, 1), r.hit);
+    try testing.expectEqual(@as(u16, 2), r.total);
+
+    // With no read-set the axis reports nothing rather than a fake full score.
+    const none = relevance(null, span);
+    try testing.expectEqual(@as(u16, 0), none.total);
+}
+
+test "the hybrid tree is old code with the new check" {
+    const alloc = testing.allocator;
+
+    const previous = [_]object.TreeEntry{
+        entry("src/a.zig", "old code"),
+        entry("tests/a_test.zig", "old test"),
+    };
+    const target = [_]object.TreeEntry{
+        entry("src/a.zig", "new code"),
+        entry("tests/a_test.zig", "new test"),
+    };
+
+    const hybrid = try hybridEntries(alloc, &previous, &target, .{});
+    defer workspace.freeTreeEntries(alloc, hybrid);
+
+    try testing.expectEqual(@as(usize, 2), hybrid.len);
+    try testing.expectEqualStrings("src/a.zig", hybrid[0].path);
+    try testing.expect(hybrid[0].blob.eql(Oid.ofBytes("old code")));
+    try testing.expectEqualStrings("tests/a_test.zig", hybrid[1].path);
+    try testing.expect(hybrid[1].blob.eql(Oid.ofBytes("new test")));
+}
+
+test "discrimination is only measured when the check itself changed" {
+    const alloc = testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(io, alloc, tmp.dir);
+    defer s.deinit();
+
+    const before = [_]object.TreeEntry{ entry("src/a.zig", "old"), entry("tests/t_test.zig", "same") };
+    const after = [_]object.TreeEntry{ entry("src/a.zig", "new"), entry("tests/t_test.zig", "same") };
+    const code_only = try spanBetween(&s, alloc, &before, &after, .{});
+    defer code_only.deinit(alloc);
+    try testing.expect(!shouldMeasureDiscrimination(code_only));
+
+    const after2 = [_]object.TreeEntry{ entry("src/a.zig", "new"), entry("tests/t_test.zig", "changed") };
+    const both = try spanBetween(&s, alloc, &before, &after2, .{});
+    defer both.deinit(alloc);
+    try testing.expect(shouldMeasureDiscrimination(both));
+}
+
+test "a check that passes on the old code is vacuous" {
+    try testing.expectEqual(verdict.Discrimination.vacuous, discriminationFrom(.green));
+    try testing.expectEqual(verdict.Discrimination.discriminating, discriminationFrom(.red));
+}
+   ¤  Ñ      src/watch.zigconst std = @import("std");
+const IgnoreList = @import("ignore.zig").IgnoreList;
+const oid = @import("oid.zig");
+const workspace = @import("workspace.zig");
+const moment = @import("moment.zig");
+const sched = @import("sched.zig");
+const grade = @import("grade.zig");
+const git = @import("git.zig");
+const ui = @import("ui.zig");
+const Store = @import("store.zig").Store;
+const Oid = oid.Oid;
+
+pub const Options = struct {
+    interval_ms: u32 = 800,
+    author: []const u8 = "you <you@localhost>",
+    on_change: ?*const fn () void = null,
+};
+
+/// Cheap state signature of the working tree: a BLAKE3 over (path, size,
+/// content hash) of every file, skipping `.sdt` and `.git`. Content is folded
+/// in so a change is detected regardless of mtime resolution. A file that
+/// vanishes mid-walk is skipped rather than fatal.
+pub fn signature(store: *Store, work_dir: std.Io.Dir) !Oid {
+    const io = store.io;
+    const alloc = store.alloc;
+
+    var hasher = oid.Hasher.init();
+    var ignores = try IgnoreList.loadMerged(alloc, work_dir, io);
+    defer ignores.deinit();
+    var buf: [32 * 1024]u8 = undefined;
+
+    var walker = try work_dir.walkSelectively(alloc);
+    defer walker.deinit();
+
+    entries: while (try walker.next(io)) |entry| {
+        if (ignores.isIgnored(entry.path, entry.kind == .directory)) continue;
+        switch (entry.kind) {
+            .directory => {
+                walker.enter(io, entry) catch continue;
+            },
+            .file => {
+                const file = work_dir.openFile(io, entry.path, .{}) catch continue;
+                defer file.close(io);
+                const st = file.stat(io) catch continue;
+                var hash = oid.Hasher.init();
+                var reader = file.readerStreaming(io, &.{});
+                while (true) {
+                    const n = reader.interface.readSliceShort(&buf) catch continue :entries;
+                    hash.update(buf[0..n]);
+                    if (n < buf.len) break;
+                }
+                const content = hash.finalOid();
+
+                var sz: [8]u8 = undefined;
+                std.mem.writeInt(u64, &sz, st.size, .big);
+
+                hasher.update(entry.path);
+                hasher.update(&sz);
+                hasher.update(&content.bytes);
+            },
+            .sym_link => {
+                const n = work_dir.readLink(io, entry.path, &buf) catch continue;
+                hasher.update(entry.path);
+                hasher.update(buf[0..n]);
+            },
+            else => {},
+        }
+    }
+
+    return hasher.finalOid();
+}
+
+fn sameFingerprint(a: ?Oid, b: ?Oid) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return a.?.eql(b.?);
+}
+
+fn nowSeconds(store: *Store) i64 {
+    return @intCast(@divTrunc(std.Io.Clock.now(.real, store.io).nanoseconds, 1_000_000_000));
+}
+
+/// The foreground path for continuous capture and grading.
+///
+/// This does exactly what the launchd agent does, in a terminal you can watch,
+/// for machines where an OS scheduler is unavailable or unwanted. It is the same
+/// `sched.tick` either way, so there is one implementation of the policy and no
+/// second code path to drift.
+///
+/// Unlike `watch`, this creates moments rather than changes: nothing here ever
+/// writes to `sdt log`, because a captured state is not a commit.
+pub fn live(
+    store: *Store,
+    work_dir: std.Io.Dir,
+    ctx: grade.Context,
+    mset: moment.Settings,
+    settings: sched.Settings,
+) !void {
+    var sset = settings;
+    sset.background_import = true;
+    const io = store.io;
+
+    var buf: [512]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &buf);
+    const out = &w.interface;
+
+    var last = signature(store, work_dir) catch oid.Oid.zero();
+    var last_git: ?Oid = null;
+
+    while (true) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(mset.interval_ms), .awake) catch {};
+
+        // The content signature is the cheap gate: unchanged tree, no work, and
+        // therefore no CPU at all while the developer is thinking.
+        const sig = signature(store, work_dir) catch continue;
+        const git_sig = git.facadeFingerprint(store, work_dir);
+        const git_moved = !sameFingerprint(last_git, git_sig);
+        if (sig.eql(last) and !git_moved and !sched.importRetryDue(store)) continue;
+        if (!sched.due(store, sset)) continue;
+
+        const r = sched.tick(store, work_dir, ctx, mset, sset) catch continue;
+        if (r.skipped == null or r.captured) {
+            last = sig;
+            last_git = git_sig;
+        }
+        if (r.skipped != null and !r.captured) continue;
+
+        if (r.absorbed) |a| {
+            if (a.commits != 0) {
+                out.print("{s}absorbed {d} git commit{s} on {s}{s}\n", .{
+                    ui.on(.dim), a.commits, if (a.commits == 1) "" else "s", a.branch(), ui.off(),
+                }) catch {};
+            }
+            if (a.followed) {
+                out.print("{s}followed git to {s}{s}\n", .{ ui.on(.dim), a.head(), ui.off() }) catch {};
+            }
+        }
+        if (r.captured) {
+            out.print("{s}captured{s}", .{ ui.on(.dim), ui.off() }) catch {};
+            if (r.graded != 0) {
+                out.print(", ran {d} check{s}", .{ r.graded, if (r.graded == 1) "" else "s" }) catch {};
+            }
+            out.writeAll("\n") catch {};
+        }
+        if (r.boundary) |b| {
+            out.print("{s}broke between moment {d} and {d}{s}  ", .{
+                ui.on(.yellow), b.last_green, b.first_red, ui.off(),
+            }) catch {};
+            out.print("{s}`sdt green` rewinds to the last state that worked{s}\n", .{
+                ui.on(.dim), ui.off(),
+            }) catch {};
+        }
+        out.flush() catch {};
+    }
+}
+
+/// Poll the working tree forever, auto-saving a snapshot whenever it changes.
+/// Runs until the process is killed (Ctrl-C).
+pub fn watch(store: *Store, work_dir: std.Io.Dir, opts: Options) !void {
+    const io = store.io;
+    const alloc = store.alloc;
+
+    var buf: [256]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &buf);
+    const out = &w.interface;
+
+    var last = try signature(store, work_dir);
+
+    while (true) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(opts.interval_ms), .awake) catch {};
+
+        const sig = signature(store, work_dir) catch continue;
+        if (sig.eql(last)) continue;
+        last = sig;
+
+        const st = workspace.status(store, work_dir, alloc) catch continue;
+        const changed = st.len > 0;
+        for (st) |e| alloc.free(e.path);
+        alloc.free(st);
+        if (!changed) continue;
+
+        const change_oid = workspace.snapshot(store, work_dir, opts.author, "live: auto-save", nowSeconds(store)) catch continue;
+
+        var hex: [Oid.len * 2]u8 = undefined;
+        _ = change_oid.toHex(&hex);
+        out.print("\u{25cf} auto-saved {s}\n", .{hex[0..12]}) catch {};
+        out.flush() catch {};
+
+        if (opts.on_change) |cb| cb();
+    }
+}
+
+// --- tests ---
+
+const testing = std.testing;
+
+test "signature changes on content change, stable otherwise" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/a.txt", .data = "hello" });
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/.gitignore", .data = "ignored/\n" });
+    try tmp.dir.createDirPath(io, "work/ignored");
+    var work = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+    defer work.close(io);
+
+    const s1 = try signature(&store, work);
+    const s1b = try signature(&store, work);
+    try testing.expect(s1.eql(s1b));
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/ignored/cache", .data = "ignored output" });
+    try testing.expect(s1.eql(try signature(&store, work)));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/a.txt", .data = "hello world!!" });
+    const s2 = try signature(&store, work);
+    try testing.expect(!s1.eql(s2));
+}
+   ¤  ã      src/workspace.zigconst std = @import("std");
+const oid = @import("oid.zig");
+const object = @import("object.zig");
+const store_mod = @import("store.zig");
+const Store = store_mod.Store;
+const ignore = @import("ignore.zig");
+const idx = @import("index.zig");
+const keyring = @import("keyring.zig");
+const seal = @import("seal.zig");
+const lazy = @import("lazy.zig");
+const Oid = oid.Oid;
+
+fn appendFile(
+    store: *Store,
+    work_dir: std.Io.Dir,
+    rel_path: []const u8,
+    cache: ?*const idx.Index,
+    fresh: ?*idx.Index,
+    entries: *std.ArrayList(object.TreeEntry),
+    comptime persist: bool,
+) !void {
+    const io = store.io;
+    const alloc = store.alloc;
+
+    const st = work_dir.statFile(io, rel_path, .{}) catch null;
+    var blob: ?Oid = null;
+    if (cache) |c| if (st) |s| {
+        if (c.lookup(rel_path, s)) |cached| {
+            if (store.has(cached)) blob = cached;
+        }
+    };
+    if (blob == null) {
+        blob = try store.fileContentFromPath(work_dir, rel_path, if (st) |s| s.size else 0, persist);
+    }
+    if (fresh) |f| if (st) |s| try f.put(rel_path, s, blob.?);
+    const exec = if (st) |s| (s.permissions.toMode() & 0o111) != 0 else false;
+    const path = try alloc.dupe(u8, rel_path);
+    errdefer alloc.free(path);
+    try entries.append(alloc, .{
+        .mode = if (exec) .executable else .regular,
+        .path = path,
+        .blob = blob.?,
+    });
+}
+
+fn scan(
+    store: *Store,
+    work_dir: std.Io.Dir,
+    cache: ?*const idx.Index,
+    fresh: ?*idx.Index,
+    plan: *const keyring.Plan,
+    comptime persist: bool,
+) ![]object.TreeEntry {
+    const io = store.io;
+    const alloc = store.alloc;
+    const contentOid = if (persist) Store.writeFileContent else Store.hashFileContent;
+
+    var ignores = try ignore.IgnoreList.loadMerged(alloc, work_dir, io);
+    defer ignores.deinit();
+
+    var entries: std.ArrayList(object.TreeEntry) = .empty;
+    errdefer {
+        for (entries.items) |e| alloc.free(e.path);
+        entries.deinit(alloc);
+    }
+
+    var walker = try work_dir.walkSelectively(alloc);
+    defer walker.deinit();
+
+    while (try walker.next(io)) |entry| {
+        switch (entry.kind) {
+            .directory => {
+                if (ignores.isIgnored(entry.path, true)) continue;
+                if (isNestedRepo(io, work_dir, entry.path)) continue;
+                try walker.enter(io, entry);
+            },
+            .file => {
+                if (plan.isSource(entry.path)) continue;
+                if (ignores.isIgnored(entry.path, false)) continue;
+                try appendFile(store, work_dir, entry.path, cache, fresh, &entries, persist);
+            },
+            .sym_link => {
+                if (plan.isSource(entry.path)) continue;
+                if (ignores.isIgnored(entry.path, false)) continue;
+                var buf: [4096]u8 = undefined;
+                const n = work_dir.readLink(io, entry.path, &buf) catch continue;
+                const blob = try contentOid(store, buf[0..n]);
+                const path = try alloc.dupe(u8, entry.path);
+                errdefer alloc.free(path);
+                try entries.append(alloc, .{
+                    .mode = .symlink,
+                    .path = path,
+                    .blob = blob,
+                });
+            },
+            else => {},
+        }
+    }
+
+    for (plan.sealed) |form| {
+        const blob = try contentOid(store, form.text);
+        const path = try alloc.dupe(u8, form.path);
+        errdefer alloc.free(path);
+        try entries.append(alloc, .{
+            .mode = .sealed,
+            .path = path,
+            .blob = blob,
+        });
+    }
+
+    const slice = try entries.toOwnedSlice(alloc);
+    std.mem.sort(object.TreeEntry, slice, {}, object.Tree.lessThan);
+    return slice;
+}
+
+fn isNestedRepo(io: std.Io, work_dir: std.Io.Dir, rel_path: []const u8) bool {
+    var buf: [4096]u8 = undefined;
+    for ([_][]const u8{ ".git", store_mod.dir_name }) |marker| {
+        const p = std.fmt.bufPrint(&buf, "{s}/{s}", .{ rel_path, marker }) catch return false;
+        if (work_dir.access(io, p, .{})) |_| return true else |_| {}
+    }
+    return false;
+}
+
+fn freeEntries(alloc: std.mem.Allocator, entries: []object.TreeEntry) void {
+    for (entries) |e| alloc.free(e.path);
+    alloc.free(entries);
+}
+
+/// The working tree as sorted tree entries, with the stat-cache consulted and
+/// refreshed exactly as a save would. Callers that want the tree's shape without
+/// creating a change (moment capture) use this instead of `snapshot`.
+/// Free with `freeTreeEntries`.
+pub fn captureEntries(store: *Store, work_dir: std.Io.Dir) ![]object.TreeEntry {
+    var fresh = idx.Index.empty(store.alloc);
+    defer fresh.deinit();
+    return (try captureWithIndex(store, work_dir, &fresh)).entries;
+}
+
+fn captureWithIndex(store: *Store, work_dir: std.Io.Dir, fresh: *idx.Index) !struct { entries: []object.TreeEntry, saved: bool } {
+    var cache = try idx.Index.load(store, store.alloc);
+    defer cache.deinit();
+
+    var plan = try keyring.prepare(store, work_dir);
+    defer plan.deinit();
+
+    const entries = try scan(store, work_dir, &cache, fresh, &plan, true);
+    const saved = if (fresh.saveIfChanged(store, &cache)) true else |_| false;
+    return .{ .entries = entries, .saved = saved };
+}
+
+pub fn freeTreeEntries(alloc: std.mem.Allocator, entries: []object.TreeEntry) void {
+    freeEntries(alloc, entries);
+}
+
+pub fn captureScratchEntries(store: *Store, work_dir: std.Io.Dir) ![]object.TreeEntry {
+    var plan = try keyring.prepare(store, work_dir);
+    defer plan.deinit();
+    return scan(store, work_dir, null, null, &plan, false);
+}
+
+pub fn snapshot(store: *Store, work_dir: std.Io.Dir, author: []const u8, message: []const u8, timestamp: i64) !Oid {
+    const alloc = store.alloc;
+
+    const entries = try captureEntries(store, work_dir);
+    defer freeEntries(alloc, entries);
+
+    const tree_oid = try store.writeTree(.{ .entries = entries });
+
+    const branch = try store.headBranch();
+    defer alloc.free(branch);
+
+    var parents_buf: [1]Oid = undefined;
+    var parents: []const Oid = parents_buf[0..0];
+    if (store.refExists(branch)) {
+        parents_buf[0] = try store.readRef(branch);
+        parents = parents_buf[0..1];
+    }
+
+    var seed: [Oid.len + 8]u8 = undefined;
+    @memcpy(seed[0..Oid.len], &tree_oid.bytes);
+    std.mem.writeInt(u64, seed[Oid.len..][0..8], @bitCast(timestamp), .big);
+    var digest: [Oid.len]u8 = undefined;
+    oid.Blake3.hash(&seed, &digest, .{});
+    var change_id: object.ChangeId = undefined;
+    @memcpy(&change_id, digest[0..16]);
+
+    const change = object.Change{
+        .tree = tree_oid,
+        .parents = parents,
+        .change_id = change_id,
+        .timestamp = timestamp,
+        .tz_offset_min = 0,
+        .author = author,
+        .message = message,
+    };
+    const change_oid = try store.writeChange(change);
+    try store.updateRef(branch, change_oid);
+    return change_oid;
+}
+
+pub const ChangeKind = enum { added, modified, deleted };
+
+pub const ContentChanges = struct {
+    before: []const object.TreeEntry,
+    after: []const object.TreeEntry,
+
+    pub const Change = struct {
+        entry: object.TreeEntry,
+        kind: ChangeKind,
+    };
+
+    pub fn next(self: *ContentChanges) ?Change {
+        while (self.before.len != 0 and self.after.len != 0) {
+            const before = self.before[0];
+            const after = self.after[0];
+            switch (std.mem.order(u8, before.path, after.path)) {
+                .lt => return self.remove(),
+                .gt => return self.add(),
+                .eq => {
+                    self.before = self.before[1..];
+                    self.after = self.after[1..];
+                    if (!before.blob.eql(after.blob)) return .{ .entry = after, .kind = .modified };
+                },
+            }
+        }
+        if (self.before.len != 0) return self.remove();
+        if (self.after.len != 0) return self.add();
+        return null;
+    }
+
+    fn remove(self: *ContentChanges) Change {
+        const entry = self.before[0];
+        self.before = self.before[1..];
+        return .{ .entry = entry, .kind = .deleted };
+    }
+
+    fn add(self: *ContentChanges) Change {
+        const entry = self.after[0];
+        self.after = self.after[1..];
+        return .{ .entry = entry, .kind = .added };
+    }
+};
+
+pub const StatusEntry = struct {
+    path: []const u8,
+    kind: ChangeKind,
+};
+
+pub const StatusSnapshot = struct {
+    tree: ?object.Tree = null,
+    index: ?idx.Index = null,
+
+    pub fn deinit(self: *StatusSnapshot, alloc: std.mem.Allocator) void {
+        if (self.tree) |tree| object.freeTree(alloc, tree);
+        if (self.index) |*cache| cache.deinit();
+    }
+};
+
+pub fn status(store: *Store, work_dir: std.Io.Dir, alloc: std.mem.Allocator) ![]StatusEntry {
+    return statusWithSnapshot(store, work_dir, alloc, null);
+}
+
+pub fn statusWithSnapshot(store: *Store, work_dir: std.Io.Dir, alloc: std.mem.Allocator, snapshot_out: ?*StatusSnapshot) ![]StatusEntry {
+    var saved_index: ?idx.Index = null;
+    defer if (saved_index) |*cache| cache.deinit();
+    const work_entries = if (snapshot_out != null) capture_now: {
+        var fresh = idx.Index.empty(store.alloc);
+        errdefer fresh.deinit();
+        const captured = try captureWithIndex(store, work_dir, &fresh);
+        if (captured.saved) saved_index = fresh else fresh.deinit();
+        break :capture_now captured.entries;
+    } else try captureEntries(store, work_dir);
+    defer freeEntries(store.alloc, work_entries);
+
+    var head_tree: ?object.Tree = null;
+    defer if (head_tree) |t| object.freeTree(store.alloc, t);
+
+    const branch = try store.headBranch();
+    defer store.alloc.free(branch);
+    if (store.refExists(branch)) {
+        const change = try store.readChange(try store.readRef(branch));
+        defer object.freeChange(store.alloc, change);
+        head_tree = try store.readTree(change.tree);
+    }
+    const head_entries = if (head_tree) |t| t.entries else &.{};
+
+    var results: std.ArrayList(StatusEntry) = .empty;
+    errdefer {
+        for (results.items) |r| alloc.free(r.path);
+        results.deinit(alloc);
+    }
+
+    if (orderedPaths(head_entries) and orderedPaths(work_entries)) {
+        var changes: ContentChanges = .{ .before = head_entries, .after = work_entries };
+        var deleted: std.ArrayList([]const u8) = .empty;
+        defer deleted.deinit(alloc);
+        while (changes.next()) |change| {
+            if (change.kind == .deleted) {
+                try deleted.append(alloc, change.entry.path);
+            } else {
+                try appendStatus(alloc, &results, change.entry.path, change.kind);
+            }
+        }
+        for (deleted.items) |path| try appendStatus(alloc, &results, path, .deleted);
+    } else {
+        try statusByPath(alloc, &results, head_entries, work_entries);
+    }
+
+    const rows = try results.toOwnedSlice(alloc);
+    if (snapshot_out) |out| {
+        out.* = .{ .tree = head_tree, .index = saved_index };
+        head_tree = null;
+        saved_index = null;
+    }
+    return rows;
+}
+
+fn orderedPaths(entries: []const object.TreeEntry) bool {
+    if (entries.len < 2) return true;
+    for (entries[0 .. entries.len - 1], entries[1..]) |a, b| {
+        if (!object.Tree.lessThan({}, a, b)) return false;
+    }
+    return true;
+}
+
+fn appendStatus(alloc: std.mem.Allocator, results: *std.ArrayList(StatusEntry), path: []const u8, kind: ChangeKind) !void {
+    const owned = try alloc.dupe(u8, path);
+    errdefer alloc.free(owned);
+    try results.append(alloc, .{ .path = owned, .kind = kind });
+}
+
+fn statusByPath(alloc: std.mem.Allocator, results: *std.ArrayList(StatusEntry), head_entries: []const object.TreeEntry, work_entries: []const object.TreeEntry) !void {
+    var head_map = std.StringHashMap(Oid).init(alloc);
+    defer head_map.deinit();
+    for (head_entries) |e| try head_map.put(e.path, e.blob);
+
+    var work_map = std.StringHashMap(Oid).init(alloc);
+    defer work_map.deinit();
+    for (work_entries) |e| try work_map.put(e.path, e.blob);
+
+    for (work_entries) |e| {
+        if (head_map.get(e.path)) |head_blob| {
+            if (!head_blob.eql(e.blob)) try appendStatus(alloc, results, e.path, .modified);
+        } else {
+            try appendStatus(alloc, results, e.path, .added);
+        }
+    }
+
+    for (head_entries) |e| {
+        if (!work_map.contains(e.path)) try appendStatus(alloc, results, e.path, .deleted);
+    }
+}
+
+pub fn materialize(store: *Store, tree_oid: Oid, dest_dir: std.Io.Dir) !void {
+    return checkout(store, dest_dir, null, tree_oid);
+}
+
+/// Move `dest_dir` from `from_tree` to `to_tree`: drop every path the old tree
+/// tracked and the new one does not, prune the directories that leaves empty,
+/// then write the new tree's files.
+///
+/// Only paths recorded in `from_tree` are ever deleted, so untracked and ignored
+/// files survive a checkout. Passing `null` for `from_tree` deletes nothing,
+/// which is what filling a fresh directory wants.
+pub fn checkout(store: *Store, dest_dir: std.Io.Dir, from_tree: ?Oid, to_tree: Oid) !void {
+    const io = store.io;
+    const alloc = store.alloc;
+
+    const target = try store.readTree(to_tree);
+    defer object.freeTree(alloc, target);
+    try lazy.ensureEntries(store, target.entries);
+
+    var previous: ?object.Tree = null;
+    defer if (previous) |p| object.freeTree(alloc, p);
+    if (from_tree) |f| {
+        if (!f.eql(to_tree)) previous = store.readTree(f) catch null;
+    }
+
+    var want = std.StringHashMap(void).init(alloc);
+    defer want.deinit();
+
+    if (previous) |p| {
+        try want.ensureTotalCapacity(@intCast(target.entries.len));
+        for (target.entries) |e| want.putAssumeCapacity(e.path, {});
+        for (p.entries) |e| {
+            if (want.contains(e.path)) continue;
+            if (e.mode == .sealed) continue;
+            dest_dir.deleteFile(io, e.path) catch {};
+        }
+    }
+
+    var key: ?seal.RepoKey = null;
+    var key_loaded = false;
+    var last_dir: ?[]const u8 = null;
+    var cached: ?struct { blob: Oid, data: []u8 } = null;
+    defer if (cached) |entry| alloc.free(entry.data);
+    for (target.entries) |e| {
+        if (e.mode == .sealed) {
+            if (!key_loaded) {
+                key_loaded = true;
+                key = keyring.currentKey(store, dest_dir) catch null;
+            }
+            const k = key orelse continue;
+            if (cached) |entry| alloc.free(entry.data);
+            cached = null;
+            try writeUnsealed(store, dest_dir, e, k);
+            continue;
+        }
+        const parent = std.fs.path.dirnamePosix(e.path);
+        if (parent) |dir| {
+            if (last_dir == null or !std.mem.eql(u8, last_dir.?, dir)) {
+                try dest_dir.createDirPath(io, dir);
+                last_dir = dir;
+            }
+        }
+        if (cached == null or !cached.?.blob.eql(e.blob)) {
+            if (cached) |entry| alloc.free(entry.data);
+            cached = null;
+            cached = .{ .blob = e.blob, .data = try store.readFileContent(e.blob) };
+        }
+        if (e.mode == .symlink) {
+            try checkoutLink(io, dest_dir, e.path, cached.?.data);
+            continue;
+        }
+        const file: std.Io.Dir.WriteFileOptions = .{ .sub_path = e.path, .data = cached.?.data };
+        writeCheckoutFile(io, dest_dir, file) catch |err| {
+            if (err != error.FileNotFound or parent == null) return err;
+            try dest_dir.createDirPath(io, parent.?);
+            try writeCheckoutFile(io, dest_dir, file);
+        };
+    }
+
+    if (previous) |p| for (p.entries) |e| {
+        if (want.contains(e.path)) continue;
+        pruneEmptyDirs(io, dest_dir, e.path);
+    };
+}
+
+fn checkoutLink(io: std.Io, dest_dir: std.Io.Dir, path: []const u8, target: []const u8) !void {
+    var existing: [std.fs.max_path_bytes]u8 = undefined;
+    if (dest_dir.readLink(io, path, &existing)) |length| {
+        if (std.mem.eql(u8, existing[0..length], target)) return;
+    } else |err| switch (err) {
+        error.NotLink => {},
+        error.FileNotFound => {
+            if (dest_dir.symLink(io, target, path, .{})) return else |create_err| {
+                if (create_err != error.PathAlreadyExists) return create_err;
+            }
+        },
+        else => return err,
+    }
+    var salt: [8]u8 = undefined;
+    io.random(&salt);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const parent = std.fs.path.dirnamePosix(path);
+    const temporary = try std.fmt.bufPrint(&buffer, "{s}{s}.sdt-link-{x}", .{ parent orelse "", if (parent != null) "/" else "", salt });
+    try dest_dir.symLink(io, target, temporary, .{});
+    errdefer dest_dir.deleteFile(io, temporary) catch {};
+    try dest_dir.rename(temporary, dest_dir, path, io);
+}
+
+fn writeCheckoutFile(io: std.Io, dest_dir: std.Io.Dir, options: std.Io.Dir.WriteFileOptions) !void {
+    if (dest_dir.statFile(io, options.sub_path, .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind == .sym_link) {
+            var file = try dest_dir.createFileAtomic(io, options.sub_path, .{ .replace = true, .permissions = options.flags.permissions });
+            defer file.deinit(io);
+            try file.file.writeStreamingAll(io, options.data);
+            return file.replace(io);
+        }
+    } else |err| if (err != error.FileNotFound) return err;
+    try dest_dir.writeFile(io, options);
+}
+
+fn writeUnsealed(store: *Store, dest_dir: std.Io.Dir, e: object.TreeEntry, k: seal.RepoKey) !void {
+    const io = store.io;
+    const alloc = store.alloc;
+    const sealed = try store.readFileContent(e.blob);
+    defer alloc.free(sealed);
+    const plain = try seal.unsealText(alloc, k, e.path, sealed);
+    defer alloc.free(plain);
+    if (std.fs.path.dirnamePosix(e.path)) |dir| {
+        try dest_dir.createDirPath(io, dir);
+    }
+    try writeCheckoutFile(io, dest_dir, .{
+        .sub_path = e.path,
+        .data = plain,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+}
+
+fn pruneEmptyDirs(io: std.Io, dest_dir: std.Io.Dir, rel_path: []const u8) void {
+    var dir = std.fs.path.dirnamePosix(rel_path);
+    while (dir) |d| : (dir = std.fs.path.dirnamePosix(d)) {
+        dest_dir.deleteDir(io, d) catch return;
+    }
+}
+
+/// Restore a single file to its HEAD content, overwriting any local edits.
+/// Errors `PathNotInHead` if the path is not tracked in the current HEAD change.
+pub fn restoreFile(store: *Store, work_dir: std.Io.Dir, rel_path: []const u8) !void {
+    const io = store.io;
+    const alloc = store.alloc;
+
+    const branch = try store.headBranch();
+    defer alloc.free(branch);
+    if (!store.refExists(branch)) return error.PathNotInHead;
+
+    const change = try store.readChange(try store.readRef(branch));
+    defer object.freeChange(alloc, change);
+    const tree = try store.readTree(change.tree);
+    defer object.freeTree(alloc, tree);
+
+    for (tree.entries) |e| {
+        if (std.mem.eql(u8, e.path, rel_path)) {
+            try lazy.ensureEntries(store, &[_]object.TreeEntry{e});
+            if (e.mode == .sealed) {
+                const k = (try keyring.currentKey(store, work_dir)) orelse return seal.Error.NotAMember;
+                return writeUnsealed(store, work_dir, e, k);
+            }
+            const data = try store.readFileContent(e.blob);
+            defer alloc.free(data);
+            if (std.fs.path.dirnamePosix(rel_path)) |dir| {
+                try work_dir.createDirPath(io, dir);
+            }
+            if (e.mode == .symlink) return checkoutLink(io, work_dir, rel_path, data);
+            try writeCheckoutFile(io, work_dir, .{ .sub_path = rel_path, .data = data });
+            return;
+        }
+    }
+    return error.PathNotInHead;
+}
+
+// --- tests ---
+
+const testing = std.testing;
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "snapshot, status, materialize" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    try tmp.dir.createDirPath(io, "work/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/a.txt", .data = "hello" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/sub/b.txt", .data = "world" });
+
+    var work = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+    defer work.close(io);
+
+    const change_oid = try snapshot(&store, work, "Nico <n@x>", "init", 1_700_000_000);
+
+    {
+        const st = try status(&store, work, alloc);
+        defer {
+            for (st) |e| alloc.free(e.path);
+            alloc.free(st);
+        }
+        try testing.expectEqual(@as(usize, 0), st.len);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/a.txt", .data = "changed" });
+    {
+        const st = try status(&store, work, alloc);
+        defer {
+            for (st) |e| alloc.free(e.path);
+            alloc.free(st);
+        }
+        try testing.expectEqual(@as(usize, 1), st.len);
+        try testing.expectEqualStrings("a.txt", st[0].path);
+        try testing.expectEqual(ChangeKind.modified, st[0].kind);
+    }
+
+    try work.deleteFile(io, "a.txt");
+    try work.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "changed" });
+    try work.writeFile(io, .{ .sub_path = "z.txt", .data = "added" });
+    const mixed = try status(&store, work, alloc);
+    defer {
+        for (mixed) |e| alloc.free(e.path);
+        alloc.free(mixed);
+    }
+    try testing.expectEqualDeep(&[_]StatusEntry{
+        .{ .path = "sub/b.txt", .kind = .modified },
+        .{ .path = "z.txt", .kind = .added },
+        .{ .path = "a.txt", .kind = .deleted },
+    }, mixed);
+
+    const change = try store.readChange(change_oid);
+    defer object.freeChange(alloc, change);
+
+    try tmp.dir.createDirPath(io, "out");
+    var out = try tmp.dir.openDir(io, "out", .{});
+    defer out.close(io);
+    try materialize(&store, change.tree, out);
+
+    const a = try out.readFileAlloc(io, "a.txt", alloc, .unlimited);
+    defer alloc.free(a);
+    try testing.expectEqualStrings("hello", a);
+
+    const b = try out.readFileAlloc(io, "sub/b.txt", alloc, .unlimited);
+    defer alloc.free(b);
+    try testing.expectEqualStrings("world", b);
+}
+
+test "unchanged captures do not rewrite the stat index and edits still refresh it" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tracked", .data = "old" });
+    const initial = try captureEntries(&store, tmp.dir);
+    defer freeEntries(alloc, initial);
+    const index_stat = try store.root.statFile(io, "index", .{});
+
+    const unchanged = try captureEntries(&store, tmp.dir);
+    defer freeEntries(alloc, unchanged);
+    try testing.expectEqual(index_stat.inode, (try store.root.statFile(io, "index", .{})).inode);
+    try testing.expect(initial[0].blob.eql(unchanged[0].blob));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tracked", .data = "new contents" });
+    const changed = try captureEntries(&store, tmp.dir);
+    defer freeEntries(alloc, changed);
+    var edited_index = try idx.Index.load(&store, alloc);
+    defer edited_index.deinit();
+    const updated = edited_index.lookup("tracked", try tmp.dir.statFile(io, "tracked", .{})).?;
+    try testing.expect(changed[0].blob.eql(updated));
+    try testing.expect(!updated.eql(initial[0].blob));
+
+    try tmp.dir.deleteFile(io, "tracked");
+    const deleted = try captureEntries(&store, tmp.dir);
+    defer freeEntries(alloc, deleted);
+    var final_index = try idx.Index.load(&store, alloc);
+    defer final_index.deinit();
+    try testing.expectEqual(@as(usize, 0), final_index.map.count());
+}
+
+test "ignored files are excluded from status and snapshot" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    try tmp.dir.createDirPath(io, "work/target");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/.sdtignore", .data = "*.o\ntarget/\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/a.txt", .data = "hello" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/junk.o", .data = "obj" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/target/big.bin", .data = "huge" });
+
+    var work = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+    defer work.close(io);
+
+    const st = try status(&store, work, alloc);
+    defer {
+        for (st) |e| alloc.free(e.path);
+        alloc.free(st);
+    }
+    for (st) |e| {
+        try testing.expect(!std.mem.eql(u8, e.path, "junk.o"));
+        try testing.expect(std.mem.indexOf(u8, e.path, "target") == null);
+    }
+
+    _ = try snapshot(&store, work, "Nico <n@x>", "init", 1_700_000_000);
+    const branch = try store.headBranch();
+    defer alloc.free(branch);
+    const change = try store.readChange(try store.readRef(branch));
+    defer object.freeChange(alloc, change);
+    const tree = try store.readTree(change.tree);
+    defer object.freeTree(alloc, tree);
+    for (tree.entries) |e| {
+        try testing.expect(!std.mem.eql(u8, e.path, "junk.o"));
+        try testing.expect(std.mem.indexOf(u8, e.path, "target") == null);
+    }
+}
+
+test "a sealed source never enters the tree and its sealed form always does" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(abs);
+    const absz = try alloc.dupeZ(u8, abs);
+    defer alloc.free(absz);
+    _ = setenv("XDG_CONFIG_HOME", absz.ptr, 1);
+    defer _ = unsetenv("XDG_CONFIG_HOME");
+
+    try tmp.dir.createDirPath(io, "work");
+    var work = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+    defer work.close(io);
+    var store = try Store.init(io, alloc, work);
+    defer store.deinit();
+
+    const id = try keyring.createIdentity(io, alloc, true);
+    var manifest = seal.Manifest.empty(alloc);
+    defer manifest.deinit();
+    _ = try manifest.addPath(".env");
+    try manifest.putMember(io, seal.newRepoKey(io), "nico", id.publicId());
+    try keyring.saveManifest(alloc, &store, &manifest);
+
+    try work.writeFile(io, .{ .sub_path = ".sdtignore", .data = ".env\n" });
+    try work.writeFile(io, .{ .sub_path = ".env", .data = "API_KEY=sk-live-1\n" });
+
+    _ = try snapshot(&store, work, "Nico <n@x>", "init", 1_700_000_000);
+
+    const branch = try store.headBranch();
+    defer alloc.free(branch);
+    const change = try store.readChange(try store.readRef(branch));
+    defer object.freeChange(alloc, change);
+    const tree = try store.readTree(change.tree);
+    defer object.freeTree(alloc, tree);
+
+    var saw_sealed = false;
+    for (tree.entries) |e| {
+        try testing.expect(!std.mem.eql(u8, e.path, seal.legacy_manifest_name));
+        if (std.mem.eql(u8, e.path, ".env")) {
+            saw_sealed = true;
+            try testing.expectEqual(object.Mode.sealed, e.mode);
+            const data = try store.readFileContent(e.blob);
+            defer alloc.free(data);
+            try testing.expect(std.mem.indexOf(u8, data, "sk-live-1") == null);
+            try testing.expect(std.mem.indexOf(u8, data, "API_KEY=gr1:") != null);
+        }
+    }
+    try testing.expect(saw_sealed);
+
+    const st = try status(&store, work, alloc);
+    defer {
+        for (st) |e| alloc.free(e.path);
+        alloc.free(st);
+    }
+    try testing.expectEqual(@as(usize, 0), st.len);
+
+    var cache = try idx.Index.load(&store, alloc);
+    defer cache.deinit();
+    try testing.expect(!cache.map.contains(".env"));
+
+    try work.deleteFile(io, ".env");
+    try tmp.dir.createDirPath(io, "out");
+    var out = try tmp.dir.openDir(io, "out", .{});
+    defer out.close(io);
+    try materialize(&store, change.tree, out);
+    const unsealed = try out.readFileAlloc(io, ".env", alloc, .unlimited);
+    defer alloc.free(unsealed);
+    try testing.expectEqualStrings("API_KEY=sk-live-1\n", unsealed);
+
+    try restoreFile(&store, work, ".env");
+    const back = try work.readFileAlloc(io, ".env", alloc, .unlimited);
+    defer alloc.free(back);
+    try testing.expectEqualStrings("API_KEY=sk-live-1\n", back);
+}
+
+test "checkout replaces symlinks without writing through them" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "out");
+    var work = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+    defer work.close(io);
+    var out = try tmp.dir.openDir(io, "out", .{});
+    defer out.close(io);
+
+    try work.writeFile(io, .{ .sub_path = "a-target", .data = "target contents" });
+    try work.symLink(io, "a-target", "z-link", .{});
+    const linked = try store.readChange(try snapshot(&store, work, "Author <a@b>", "link", 1));
+    defer object.freeChange(alloc, linked);
+    try out.writeFile(io, .{ .sub_path = "z-link", .data = "regular file" });
+    try materialize(&store, linked.tree, out);
+    try materialize(&store, linked.tree, out);
+    var link_target: [64]u8 = undefined;
+    const length = try out.readLink(io, "z-link", &link_target);
+    try testing.expectEqualStrings("a-target", link_target[0..length]);
+    const first_target = try out.readFileAlloc(io, "a-target", alloc, .unlimited);
+    defer alloc.free(first_target);
+    try testing.expectEqualStrings("target contents", first_target);
+
+    try work.deleteFile(io, "z-link");
+    try work.writeFile(io, .{ .sub_path = "z-link", .data = "regular replacement" });
+    const regular = try store.readChange(try snapshot(&store, work, "Author <a@b>", "file", 2));
+    defer object.freeChange(alloc, regular);
+    try checkout(&store, out, linked.tree, regular.tree);
+    try testing.expectEqual(std.Io.File.Kind.file, (try out.statFile(io, "z-link", .{ .follow_symlinks = false })).kind);
+    const replacement = try out.readFileAlloc(io, "z-link", alloc, .unlimited);
+    defer alloc.free(replacement);
+    try testing.expectEqualStrings("regular replacement", replacement);
+    const second_target = try out.readFileAlloc(io, "a-target", alloc, .unlimited);
+    defer alloc.free(second_target);
+    try testing.expectEqualStrings("target contents", second_target);
+}
+
+test "restoreFile discards local edits to one file" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    try tmp.dir.createDirPath(io, "work/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/sub/b.txt", .data = "original" });
+
+    var work = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+    defer work.close(io);
+
+    _ = try snapshot(&store, work, "Nico <n@x>", "init", 1_700_000_000);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/sub/b.txt", .data = "corrupted" });
+    try restoreFile(&store, work, "sub/b.txt");
+
+    const got = try work.readFileAlloc(io, "sub/b.txt", alloc, .unlimited);
+    defer alloc.free(got);
+    try testing.expectEqualStrings("original", got);
+
+    try testing.expectError(error.PathNotInHead, restoreFile(&store, work, "nope.txt"));
+}
+
+test "a nested repository is never captured" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    try tmp.dir.createDirPath(io, "work/vendor/lib/src");
+    try tmp.dir.createDirPath(io, "work/scratch/inner");
+    try tmp.dir.createDirPath(io, "work/plain/deep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/a.txt", .data = "hello" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/vendor/lib/.git", .data = "gitdir: /elsewhere\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/vendor/lib/src/x.c", .data = "int x;" });
+    try tmp.dir.createDirPath(io, "work/scratch/inner/.sdt");
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/scratch/inner/note.md", .data = "inner" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/scratch/keep.txt", .data = "kept" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/plain/deep/b.txt", .data = "b" });
+
+    var work = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+    defer work.close(io);
+
+    const st = try status(&store, work, alloc);
+    defer {
+        for (st) |e| alloc.free(e.path);
+        alloc.free(st);
+    }
+    var saw_keep = false;
+    var saw_deep = false;
+    for (st) |e| {
+        try testing.expect(std.mem.indexOf(u8, e.path, "vendor/lib/") == null);
+        try testing.expect(std.mem.indexOf(u8, e.path, "scratch/inner") == null);
+        if (std.mem.eql(u8, e.path, "scratch/keep.txt")) saw_keep = true;
+        if (std.mem.eql(u8, e.path, "plain/deep/b.txt")) saw_deep = true;
+    }
+    try testing.expect(saw_keep);
+    try testing.expect(saw_deep);
+}
+   ¤  Wj      src/worktrees.zigconst std = @import("std");
+const oid = @import("oid.zig");
+const object = @import("object.zig");
+const branches = @import("branches.zig");
+const history = @import("history.zig");
+const merge_mod = @import("merge.zig");
+const oplog = @import("oplog.zig");
+const sync = @import("sync.zig");
+const workspace = @import("workspace.zig");
+const store_mod = @import("store.zig");
+const Store = store_mod.Store;
+const Oid = oid.Oid;
+
+pub const Error = error{
+    InvalidPath,
+    AlreadyRegistered,
+    WorktreeNotFound,
+    WorktreeMissing,
+    WorktreeRemoved,
+    WorktreeDirty,
+    NothingToMerge,
+    RestoreTargetExists,
+    CannotRemoveOrigin,
+    CorruptRegistry,
+    AmbiguousWorktree,
+};
+
+pub const State = enum { active, removed };
+
+pub const Entry = struct {
+    id: []const u8,
+    state: State,
+    branch: []const u8,
+    baseline: Oid,
+    original_path: []const u8,
+    path: []const u8,
+
+    pub fn deinit(self: Entry, alloc: std.mem.Allocator) void {
+        alloc.free(self.id);
+        alloc.free(self.branch);
+        alloc.free(self.original_path);
+        alloc.free(self.path);
+    }
+};
+
+pub const Inspection = struct {
+    entry: Entry,
+    branch: ?[]u8,
+    tip: ?Oid,
+    ahead: usize,
+    changes: []workspace.StatusEntry,
+
+    pub fn deinit(self: Inspection, alloc: std.mem.Allocator) void {
+        self.entry.deinit(alloc);
+        if (self.branch) |branch| alloc.free(branch);
+        for (self.changes) |change| alloc.free(change.path);
+        alloc.free(self.changes);
+    }
+
+    pub fn dirty(self: Inspection) bool {
+        return self.changes.len != 0;
+    }
+};
+
+pub const MergeResult = struct {
+    prev: Oid,
+    new: Oid,
+    fast_forward: bool,
+    imported: usize,
+    conflicts: [][]u8,
+
+    pub fn clean(self: MergeResult) bool {
+        return self.conflicts.len == 0;
+    }
+
+    pub fn deinit(self: MergeResult, alloc: std.mem.Allocator) void {
+        for (self.conflicts) |path| alloc.free(path);
+        alloc.free(self.conflicts);
+    }
+};
+
+const registry_dir = "worktrees";
+
+fn validPath(path: []const u8) bool {
+    return path.len != 0 and std.fs.path.isAbsolute(path) and std.mem.indexOfAny(u8, path, "\n\r\x00") == null;
+}
+
+fn idFor(path: []const u8, out: *[32]u8) []const u8 {
+    var digest: [16]u8 = undefined;
+    std.crypto.hash.Blake3.hash(path, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    @memcpy(out, &hex);
+    return out;
+}
+
+fn recordPath(id: []const u8, out: []u8) ![]const u8 {
+    return std.fmt.bufPrint(out, registry_dir ++ "/{s}", .{id});
+}
+
+fn writeEntry(store: *Store, entry: Entry) !void {
+    try store.root.createDirPath(store.io, registry_dir);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(store.alloc);
+    try body.print(store.alloc, "{s}\n{s}\n", .{ @tagName(entry.state), entry.branch });
+    var hex: [Oid.len * 2]u8 = undefined;
+    _ = entry.baseline.toHex(&hex);
+    try body.print(store.alloc, "{s}\n{s}\n{s}\n", .{ hex, entry.original_path, entry.path });
+    var path_buf: [96]u8 = undefined;
+    try store.writeFileAtomic(try recordPath(entry.id, &path_buf), body.items);
+}
+
+fn parseEntry(alloc: std.mem.Allocator, id: []const u8, data: []const u8) !Entry {
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, data, "\n"), '\n');
+    const state_text = lines.next() orelse return Error.CorruptRegistry;
+    const branch = lines.next() orelse return Error.CorruptRegistry;
+    const baseline = lines.next() orelse return Error.CorruptRegistry;
+    const original_path = lines.next() orelse return Error.CorruptRegistry;
+    const path = lines.next() orelse return Error.CorruptRegistry;
+    if (lines.next() != null) return Error.CorruptRegistry;
+    if (!validPath(original_path) or !validPath(path)) return Error.CorruptRegistry;
+    const owned_id = try alloc.dupe(u8, id);
+    errdefer alloc.free(owned_id);
+    const owned_branch = try alloc.dupe(u8, branch);
+    errdefer alloc.free(owned_branch);
+    const owned_original = try alloc.dupe(u8, original_path);
+    errdefer alloc.free(owned_original);
+    const owned_path = try alloc.dupe(u8, path);
+    errdefer alloc.free(owned_path);
+    return .{
+        .id = owned_id,
+        .state = std.meta.stringToEnum(State, state_text) orelse return Error.CorruptRegistry,
+        .branch = owned_branch,
+        .baseline = Oid.fromHex(baseline) catch return Error.CorruptRegistry,
+        .original_path = owned_original,
+        .path = owned_path,
+    };
+}
+
+pub fn register(store: *Store, path: []const u8) !Entry {
+    if (!validPath(path)) return Error.InvalidPath;
+    var id_buf: [32]u8 = undefined;
+    const id = idFor(path, &id_buf);
+    var path_buf: [96]u8 = undefined;
+    if (store.root.access(store.io, try recordPath(id, &path_buf), .{})) |_| return Error.AlreadyRegistered else |_| {}
+    var child = try openWorktree(store, path);
+    defer child.dir.close(store.io);
+    defer child.store.deinit();
+    const branch = try child.store.headBranch();
+    defer store.alloc.free(branch);
+    const baseline = try tipOrZero(&child.store, branch);
+    const entry = try dupe(store.alloc, .{
+        .id = id,
+        .state = .active,
+        .branch = branch,
+        .baseline = baseline,
+        .original_path = path,
+        .path = path,
+    });
+    errdefer entry.deinit(store.alloc);
+    try writeEntry(store, entry);
+    return entry;
+}
+
+pub fn create(store: *Store, origin_abs: []const u8, destination_abs: []const u8) !Entry {
+    if (!validPath(origin_abs) or !validPath(destination_abs)) return Error.InvalidPath;
+    if (std.mem.eql(u8, origin_abs, destination_abs)) return Error.CannotRemoveOrigin;
+    try branches.work(store.io, origin_abs, destination_abs);
+    errdefer std.Io.Dir.cwd().deleteTree(store.io, destination_abs) catch {};
+    try forgetInherited(store.io, store.alloc, destination_abs);
+    return register(store, destination_abs);
+}
+
+pub fn forgetInherited(io: std.Io, alloc: std.mem.Allocator, destination_abs: []const u8) !void {
+    const inherited = try std.fs.path.join(alloc, &.{ destination_abs, store_mod.dir_name, registry_dir });
+    defer alloc.free(inherited);
+    std.Io.Dir.cwd().deleteTree(io, inherited) catch {};
+}
+
+pub fn name(entry: Entry) []const u8 {
+    return std.fs.path.basename(entry.original_path);
+}
+
+pub fn find(store: *Store, alloc: std.mem.Allocator, spec: []const u8) !Entry {
+    if (spec.len == 0) return Error.WorktreeNotFound;
+    const entries = try list(store, alloc, true);
+    defer {
+        for (entries) |entry| entry.deinit(alloc);
+        alloc.free(entries);
+    }
+    const resolved: ?[:0]u8 = std.Io.Dir.cwd().realPathFileAlloc(store.io, spec, alloc) catch null;
+    defer if (resolved) |path| alloc.free(path);
+    const joined: ?[]u8 = if (std.fs.path.isAbsolute(spec)) null else blk: {
+        const cwd = std.Io.Dir.cwd().realPathFileAlloc(store.io, ".", alloc) catch break :blk null;
+        defer alloc.free(cwd);
+        break :blk try std.fs.path.resolve(alloc, &.{ cwd, spec });
+    };
+    defer if (joined) |path| alloc.free(path);
+
+    var match: ?usize = null;
+    for (entries, 0..) |entry, i| {
+        const exact = std.mem.eql(u8, entry.id, spec) or
+            std.mem.eql(u8, entry.original_path, spec) or
+            std.mem.eql(u8, entry.path, spec) or
+            (resolved != null and (std.mem.eql(u8, entry.original_path, resolved.?) or std.mem.eql(u8, entry.path, resolved.?))) or
+            (joined != null and std.mem.eql(u8, entry.original_path, joined.?));
+        if (exact) return dupe(alloc, entry);
+        const loose = std.mem.eql(u8, name(entry), spec) or
+            (spec.len >= 4 and std.mem.startsWith(u8, entry.id, spec));
+        if (!loose) continue;
+        if (match != null) return Error.AmbiguousWorktree;
+        match = i;
+    }
+    const index = match orelse return Error.WorktreeNotFound;
+    return dupe(alloc, entries[index]);
+}
+
+fn dupe(alloc: std.mem.Allocator, entry: Entry) !Entry {
+    const id = try alloc.dupe(u8, entry.id);
+    errdefer alloc.free(id);
+    const branch = try alloc.dupe(u8, entry.branch);
+    errdefer alloc.free(branch);
+    const original_path = try alloc.dupe(u8, entry.original_path);
+    errdefer alloc.free(original_path);
+    const path = try alloc.dupe(u8, entry.path);
+    return .{
+        .id = id,
+        .state = entry.state,
+        .branch = branch,
+        .baseline = entry.baseline,
+        .original_path = original_path,
+        .path = path,
+    };
+}
+
+pub fn get(store: *Store, alloc: std.mem.Allocator, id: []const u8) !Entry {
+    var path_buf: [96]u8 = undefined;
+    const data = store.root.readFileAlloc(store.io, try recordPath(id, &path_buf), alloc, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => return Error.WorktreeNotFound,
+        else => return err,
+    };
+    defer alloc.free(data);
+    return parseEntry(alloc, id, data);
+}
+
+pub fn list(store: *Store, alloc: std.mem.Allocator, include_removed: bool) ![]Entry {
+    var out: std.ArrayList(Entry) = .empty;
+    errdefer {
+        for (out.items) |entry| entry.deinit(alloc);
+        out.deinit(alloc);
+    }
+    var dir = store.root.openDir(store.io, registry_dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return out.toOwnedSlice(alloc),
+        else => return err,
+    };
+    defer dir.close(store.io);
+    var iterator = dir.iterate();
+    while (try iterator.next(store.io)) |item| {
+        if (item.kind != .file) continue;
+        const entry = try get(store, alloc, item.name);
+        if (!include_removed and entry.state == .removed) {
+            entry.deinit(alloc);
+            continue;
+        }
+        try out.append(alloc, entry);
+    }
+    std.sort.pdq(Entry, out.items, {}, struct {
+        fn lessThan(_: void, a: Entry, b: Entry) bool {
+            return std.mem.lessThan(u8, a.original_path, b.original_path);
+        }
+    }.lessThan);
+    return out.toOwnedSlice(alloc);
+}
+
+fn openWorktree(store: *Store, path: []const u8) !struct { dir: std.Io.Dir, store: Store } {
+    var dir = std.Io.Dir.openDirAbsolute(store.io, path, .{ .iterate = true }) catch return Error.WorktreeMissing;
+    errdefer dir.close(store.io);
+    const child = Store.open(store.io, store.alloc, dir) catch return Error.WorktreeMissing;
+    return .{ .dir = dir, .store = child };
+}
+
+pub fn inspect(store: *Store, alloc: std.mem.Allocator, id: []const u8) !Inspection {
+    const entry = try get(store, alloc, id);
+    errdefer entry.deinit(alloc);
+    if (entry.state == .removed) {
+        return .{ .entry = entry, .branch = null, .tip = null, .ahead = 0, .changes = try alloc.alloc(workspace.StatusEntry, 0) };
+    }
+    var child = try openWorktree(store, entry.path);
+    defer child.dir.close(store.io);
+    defer child.store.deinit();
+    const branch = try child.store.headBranch();
+    errdefer alloc.free(branch);
+    const tip = child.store.readRef(branch) catch null;
+    const ahead = if (tip) |t| try aheadOf(&child.store, alloc, t, entry.baseline) else 0;
+    const changes = try workspace.status(&child.store, child.dir, alloc);
+    return .{ .entry = entry, .branch = branch, .tip = tip, .ahead = ahead, .changes = changes };
+}
+
+fn aheadOf(store: *Store, alloc: std.mem.Allocator, tip: Oid, baseline: Oid) !usize {
+    var ahead: usize = 0;
+    var current = tip;
+    while (!current.eql(baseline)) {
+        const change = store.readChange(current) catch return history.Error.NotAChange;
+        defer object.freeChange(alloc, change);
+        ahead += 1;
+        if (change.parents.len == 0) break;
+        current = change.parents[0];
+    }
+    return ahead;
+}
+
+fn importObjects(destination: *Store, source: *Store, alloc: std.mem.Allocator) !usize {
+    const ids = try sync.objectIds(source, alloc);
+    defer alloc.free(ids);
+    var imported: usize = 0;
+    for (ids) |id| {
+        if (destination.has(id)) continue;
+        if (try destination.copyRawLocal(source, id)) |_| {
+            if (!destination.has(id)) return error.CorruptObject;
+            imported += 1;
+            continue;
+        }
+        const raw = try source.readRaw(id);
+        defer alloc.free(raw);
+        const written = try destination.writeRaw(raw);
+        if (!written.eql(id)) return error.CorruptObject;
+        imported += 1;
+    }
+    return imported;
+}
+
+fn tipOrZero(store: *Store, branch: []const u8) !Oid {
+    return store.readRef(branch) catch |err| switch (err) {
+        Store.Error.RefNotFound => Oid.zero(),
+        else => return err,
+    };
+}
+
+pub fn mergeWorktree(
+    store: *Store,
+    alloc: std.mem.Allocator,
+    id: []const u8,
+    destination_branch: []const u8,
+    author: []const u8,
+    timestamp: i64,
+) !MergeResult {
+    const inspection = try inspect(store, alloc, id);
+    defer inspection.deinit(alloc);
+    if (inspection.entry.state == .removed) return Error.WorktreeRemoved;
+    if (inspection.dirty()) return Error.WorktreeDirty;
+    const child_tip = inspection.tip orelse return Error.NothingToMerge;
+    if (child_tip.eql(inspection.entry.baseline)) return Error.NothingToMerge;
+    const destination_prev = try tipOrZero(store, destination_branch);
+    if (destination_prev.eql(child_tip)) return Error.NothingToMerge;
+    if (destination_prev.isZero() and !inspection.entry.baseline.isZero()) return history.Error.UnbornBranch;
+
+    var child = try openWorktree(store, inspection.entry.path);
+    defer child.dir.close(store.io);
+    defer child.store.deinit();
+    const imported = try importObjects(store, &child.store, alloc);
+
+    if (destination_prev.eql(inspection.entry.baseline)) {
+        try store.updateRef(destination_branch, child_tip);
+        errdefer oplog.applyRef(store, destination_branch, destination_prev) catch {};
+        try oplog.record(store, .{
+            .kind = .other,
+            .branch = destination_branch,
+            .prev = destination_prev,
+            .new = child_tip,
+            .timestamp = timestamp,
+        });
+        return .{
+            .prev = destination_prev,
+            .new = child_tip,
+            .fast_forward = true,
+            .imported = imported,
+            .conflicts = try alloc.alloc([]u8, 0),
+        };
+    }
+
+    const destination_change = try store.readChange(destination_prev);
+    defer object.freeChange(alloc, destination_change);
+    const child_change = try store.readChange(child_tip);
+    defer object.freeChange(alloc, child_change);
+    const ancestor = try merge_mod.commonAncestor(store, alloc, destination_prev, child_tip);
+    const base_tree: ?Oid = if (ancestor) |base| blk: {
+        const change = try store.readChange(base);
+        defer object.freeChange(alloc, change);
+        break :blk change.tree;
+    } else null;
+    const merged = try merge_mod.mergeTrees(store, alloc, base_tree, destination_change.tree, child_change.tree);
+    errdefer merge_mod.freeMergeResult(alloc, merged);
+    const parents = [_]Oid{ destination_prev, child_tip };
+    var change_id: object.ChangeId = undefined;
+    @memcpy(&change_id, merged.tree.bytes[0..16]);
+    const message = try std.fmt.allocPrint(alloc, "merge worktree {s} into {s}", .{ id, destination_branch });
+    defer alloc.free(message);
+    const merge_oid = try store.writeChange(.{
+        .tree = merged.tree,
+        .parents = &parents,
+        .change_id = change_id,
+        .timestamp = timestamp,
+        .tz_offset_min = 0,
+        .author = author,
+        .message = message,
+    });
+    try store.updateRef(destination_branch, merge_oid);
+    errdefer store.updateRef(destination_branch, destination_prev) catch {};
+    try oplog.record(store, .{
+        .kind = .other,
+        .branch = destination_branch,
+        .prev = destination_prev,
+        .new = merge_oid,
+        .timestamp = timestamp,
+    });
+    return .{
+        .prev = destination_prev,
+        .new = merge_oid,
+        .fast_forward = false,
+        .imported = imported,
+        .conflicts = merged.conflicts,
+    };
+}
+
+fn removedPath(alloc: std.mem.Allocator, original: []const u8, id: []const u8) ![]u8 {
+    return std.fmt.allocPrint(alloc, "{s}.sdt-removed-{s}", .{ original, id });
+}
+
+pub fn remove(store: *Store, alloc: std.mem.Allocator, origin_abs: []const u8, id: []const u8) !Entry {
+    var entry = try get(store, alloc, id);
+    errdefer entry.deinit(alloc);
+    if (entry.state == .removed) return Error.WorktreeRemoved;
+    if (std.mem.eql(u8, origin_abs, entry.path)) return Error.CannotRemoveOrigin;
+    const archived = try removedPath(alloc, entry.original_path, entry.id);
+    defer alloc.free(archived);
+    if (std.Io.Dir.cwd().access(store.io, archived, .{})) |_| return Error.RestoreTargetExists else |_| {}
+    const owned_archived = try alloc.dupe(u8, archived);
+    const old_path = entry.path;
+    std.Io.Dir.cwd().rename(old_path, std.Io.Dir.cwd(), archived, store.io) catch {
+        alloc.free(owned_archived);
+        return Error.WorktreeMissing;
+    };
+    errdefer std.Io.Dir.cwd().rename(archived, std.Io.Dir.cwd(), old_path, store.io) catch {};
+    entry.path = owned_archived;
+    entry.state = .removed;
+    try writeEntry(store, entry);
+    alloc.free(old_path);
+    return entry;
+}
+
+pub fn restore(store: *Store, alloc: std.mem.Allocator, id: []const u8) !Entry {
+    var entry = try get(store, alloc, id);
+    errdefer entry.deinit(alloc);
+    if (entry.state == .active) return Error.AlreadyRegistered;
+    if (std.Io.Dir.cwd().access(store.io, entry.original_path, .{})) |_| return Error.RestoreTargetExists else |_| {}
+    const owned_original = try alloc.dupe(u8, entry.original_path);
+    const old_path = entry.path;
+    std.Io.Dir.cwd().rename(old_path, std.Io.Dir.cwd(), entry.original_path, store.io) catch {
+        alloc.free(owned_original);
+        return Error.WorktreeMissing;
+    };
+    errdefer std.Io.Dir.cwd().rename(entry.original_path, std.Io.Dir.cwd(), old_path, store.io) catch {};
+    entry.path = owned_original;
+    entry.state = .active;
+    try writeEntry(store, entry);
+    alloc.free(old_path);
+    return entry;
+}
+
+const testing = std.testing;
+
+fn save(dir: std.Io.Dir, store: *Store, text: []const u8, timestamp: i64) !Oid {
+    try dir.writeFile(std.testing.io, .{ .sub_path = "file", .data = text });
+    return workspace.snapshot(store, dir, "T <t@e>", text, timestamp);
+}
+
+test "register list inspect remove and restore preserve the complete worktree" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "origin");
+    var origin = try tmp.dir.openDir(io, "origin", .{ .iterate = true });
+    defer origin.close(io);
+    var store = try Store.init(io, alloc, origin);
+    defer store.deinit();
+    _ = try save(origin, &store, "base", 1);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const origin_abs = try std.fs.path.join(alloc, &.{ root, "origin" });
+    defer alloc.free(origin_abs);
+    const child_abs = try std.fs.path.join(alloc, &.{ root, "child" });
+    defer alloc.free(child_abs);
+
+    const made = try create(&store, origin_abs, child_abs);
+    const id = try alloc.dupe(u8, made.id);
+    made.deinit(alloc);
+    defer alloc.free(id);
+    const entries = try list(&store, alloc, false);
+    defer {
+        for (entries) |entry| entry.deinit(alloc);
+        alloc.free(entries);
+    }
+    try testing.expectEqual(@as(usize, 1), entries.len);
+
+    const before = try inspect(&store, alloc, id);
+    defer before.deinit(alloc);
+    try testing.expect(!before.dirty());
+
+    const removed = try remove(&store, alloc, origin_abs, id);
+    const archive = try alloc.dupe(u8, removed.path);
+    removed.deinit(alloc);
+    defer alloc.free(archive);
+    try std.Io.Dir.cwd().access(io, archive, .{});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, child_abs, .{}));
+
+    const restored = try restore(&store, alloc, id);
+    restored.deinit(alloc);
+    const restored_file = try std.fs.path.join(alloc, &.{ child_abs, "file" });
+    defer alloc.free(restored_file);
+    const body = try std.Io.Dir.cwd().readFileAlloc(io, restored_file, alloc, .unlimited);
+    defer alloc.free(body);
+    try testing.expectEqualStrings("base", body);
+}
+
+test "find answers to the id, its prefix, the path, and the directory name" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "origin");
+    var origin = try tmp.dir.openDir(io, "origin", .{ .iterate = true });
+    defer origin.close(io);
+    var store = try Store.init(io, alloc, origin);
+    defer store.deinit();
+    _ = try save(origin, &store, "base", 1);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const origin_abs = try std.fs.path.join(alloc, &.{ root, "origin" });
+    defer alloc.free(origin_abs);
+    const child_abs = try std.fs.path.join(alloc, &.{ root, "child" });
+    defer alloc.free(child_abs);
+    const made = try create(&store, origin_abs, child_abs);
+    defer made.deinit(alloc);
+
+    const specs = [_][]const u8{ made.id, made.id[0..6], child_abs, "child" };
+    for (specs) |spec| {
+        const found = try find(&store, alloc, spec);
+        defer found.deinit(alloc);
+        try testing.expectEqualStrings(made.id, found.id);
+        try testing.expectEqualStrings("child", name(found));
+    }
+    try testing.expectError(Error.WorktreeNotFound, find(&store, alloc, "nowhere"));
+
+    const inherited = try std.fs.path.join(alloc, &.{ child_abs, store_mod.dir_name, registry_dir });
+    defer alloc.free(inherited);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, inherited, .{}));
+
+    const looked = try inspect(&store, alloc, made.id);
+    defer looked.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), looked.ahead);
+}
+
+test "merge worktree imports objects and is reversible independently of removal" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "origin");
+    var origin = try tmp.dir.openDir(io, "origin", .{ .iterate = true });
+    defer origin.close(io);
+    var store = try Store.init(io, alloc, origin);
+    defer store.deinit();
+    const base = try save(origin, &store, "base", 1);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const origin_abs = try std.fs.path.join(alloc, &.{ root, "origin" });
+    defer alloc.free(origin_abs);
+    const child_abs = try std.fs.path.join(alloc, &.{ root, "child" });
+    defer alloc.free(child_abs);
+    const made = try create(&store, origin_abs, child_abs);
+    const id = try alloc.dupe(u8, made.id);
+    made.deinit(alloc);
+    defer alloc.free(id);
+
+    var child_dir = try std.Io.Dir.openDirAbsolute(io, child_abs, .{ .iterate = true });
+    defer child_dir.close(io);
+    var child_store = try Store.open(io, alloc, child_dir);
+    const child_tip = try save(child_dir, &child_store, "changed", 2);
+    child_store.deinit();
+
+    const looked = try inspect(&store, alloc, id);
+    defer looked.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), looked.ahead);
+
+    const merged = try mergeWorktree(&store, alloc, id, "main", "T <t@e>", 3);
+    defer merged.deinit(alloc);
+    try testing.expect(merged.fast_forward);
+    try testing.expect(merged.new.eql(child_tip));
+    try testing.expect(merged.imported > 0);
+    try testing.expect((try store.readRef("main")).eql(child_tip));
+    try oplog.undo(&store, null);
+    try testing.expect((try store.readRef("main")).eql(base));
+    try std.Io.Dir.cwd().access(io, child_abs, .{});
+}
+
+test "a worktree created before the first save can be listed and merged into the unborn branch" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var origin = try tmp.dir.createDirPathOpen(io, "origin", .{ .open_options = .{ .iterate = true } });
+    defer origin.close(io);
+    var store = try Store.init(io, alloc, origin);
+    defer store.deinit();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const origin_abs = try std.fs.path.join(alloc, &.{ root, "origin" });
+    defer alloc.free(origin_abs);
+    const child_abs = try std.fs.path.join(alloc, &.{ root, "child" });
+    defer alloc.free(child_abs);
+    const made = try create(&store, origin_abs, child_abs);
+    defer made.deinit(alloc);
+    try testing.expect(made.baseline.isZero());
+    try testing.expect(!store.refExists("main"));
+
+    const listed = try find(&store, alloc, "child");
+    defer listed.deinit(alloc);
+    try testing.expectEqualStrings(made.id, listed.id);
+    try testing.expectError(Error.NothingToMerge, mergeWorktree(&store, alloc, made.id, "main", "T <t@e>", 2));
+
+    var child = try openWorktree(&store, child_abs);
+    defer child.dir.close(io);
+    defer child.store.deinit();
+    const child_tip = try save(child.dir, &child.store, "first save", 3);
+    const inspected = try inspect(&store, alloc, made.id);
+    defer inspected.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), inspected.ahead);
+    try testing.expect(!inspected.dirty());
+
+    const merged = try mergeWorktree(&store, alloc, made.id, "main", "T <t@e>", 4);
+    defer merged.deinit(alloc);
+    try testing.expect(merged.fast_forward);
+    try testing.expect(merged.prev.isZero());
+    try testing.expect((try store.readRef("main")).eql(child_tip));
+    try testing.expectError(Error.NothingToMerge, mergeWorktree(&store, alloc, made.id, "main", "T <t@e>", 5));
+    try oplog.undo(&store, null);
+    try testing.expect(!store.refExists("main"));
+    try oplog.redo(&store, null);
+    try testing.expect((try store.readRef("main")).eql(child_tip));
+    try testing.expect((try child.store.readRef("main")).eql(child_tip));
+}
+
+test "merge worktree refuses dirty files without moving the destination" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "origin");
+    var origin = try tmp.dir.openDir(io, "origin", .{ .iterate = true });
+    defer origin.close(io);
+    var store = try Store.init(io, alloc, origin);
+    defer store.deinit();
+    const base = try save(origin, &store, "base", 1);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const origin_abs = try std.fs.path.join(alloc, &.{ root, "origin" });
+    defer alloc.free(origin_abs);
+    const child_abs = try std.fs.path.join(alloc, &.{ root, "child" });
+    defer alloc.free(child_abs);
+    const made = try create(&store, origin_abs, child_abs);
+    const id = try alloc.dupe(u8, made.id);
+    made.deinit(alloc);
+    defer alloc.free(id);
+    var child = try std.Io.Dir.openDirAbsolute(io, child_abs, .{});
+    defer child.close(io);
+    try child.writeFile(io, .{ .sub_path = "file", .data = "dirty" });
+
+    try testing.expectError(Error.WorktreeDirty, mergeWorktree(&store, alloc, id, "main", "T <t@e>", 2));
+    try testing.expect((try store.readRef("main")).eql(base));
+}
+   ¤  ‡¨      src/wormhole.zigconst std = @import("std");
+
+const net = std.Io.net;
+const Group = std.crypto.ecc.Ristretto255;
+const scalar = Group.scalar;
+const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+const Blake3 = std.crypto.hash.Blake3;
+
+pub const protocol_magic = "GRWH1";
+pub const version_domain = "gr-wormhole-v1";
+
+const generator_m_domain = version_domain ++ " generator M";
+const generator_n_domain = version_domain ++ " generator N";
+const password_salt = version_domain ++ " password";
+const password_info = version_domain ++ " spake2 w";
+const transcript_domain = version_domain ++ " transcript";
+const session_info = version_domain ++ " session key";
+const confirm_sender_label = version_domain ++ " confirm sender";
+const confirm_receiver_label = version_domain ++ " confirm receiver";
+const transfer_salt = version_domain ++ " transfer";
+const transfer_info = version_domain ++ " transfer key";
+const record_salt = version_domain ++ " record";
+const record_sender_info = version_domain ++ " sender to receiver";
+const record_receiver_info = version_domain ++ " receiver to sender";
+const record_aad_domain = version_domain ++ " record";
+
+pub const key_len = 32;
+pub const element_len = Group.encoded_length;
+pub const confirm_len = 32;
+
+pub const max_code_len = 64;
+pub const max_password_len = 128;
+pub const max_frame_len = 1 << 20;
+pub const record_chunk_len = 32 * 1024;
+pub const max_slot_attempts: u32 = 5;
+pub const max_slot: u16 = 99;
+
+pub const Error = error{
+    BadCode,
+    BadHandshake,
+    ConfirmationFailed,
+    ProtocolError,
+    FrameTooLarge,
+    SlotBurned,
+    BadRecord,
+};
+
+pub const Role = enum {
+    sender,
+    receiver,
+
+    fn tag(self: Role) u8 {
+        return switch (self) {
+            .sender => 'S',
+            .receiver => 'R',
+        };
+    }
+
+    fn other(self: Role) Role {
+        return switch (self) {
+            .sender => .receiver,
+            .receiver => .sender,
+        };
+    }
+};
+
+pub const words = [_][]const u8{
+    "acrobat",  "airport", "almanac",  "amuse",     "anchor",    "antenna",  "apple",    "april",
+    "arcade",   "armor",   "artist",   "aspect",    "atlas",     "autumn",   "avocado",  "bagel",
+    "bakery",   "balloon", "bamboo",   "bandit",    "banjo",     "barrel",   "basket",   "batch",
+    "beacon",   "beaver",  "bedrock",  "beehive",   "bellhop",   "bicycle",  "bishop",   "bison",
+    "blanket",  "blender", "blizzard", "blossom",   "bobcat",    "bonsai",   "bookend",  "boomerang",
+    "bottle",   "boulder", "bracket",  "brandy",    "bravo",     "brisket",  "bronco",   "bucket",
+    "buffalo",  "bugle",   "bunker",   "burrito",   "cabinet",   "cactus",   "camera",   "campus",
+    "canary",   "candle",  "canyon",   "capsule",   "caravan",   "cardinal", "cargo",    "carnival",
+    "carpet",   "cartoon", "cascade",  "cashew",    "catalog",   "cedar",    "celery",   "cement",
+    "census",   "chalk",   "chapter",  "cheddar",   "chimney",   "chisel",   "chorus",   "chowder",
+    "cinnamon", "circus",  "clamp",    "clarinet",  "classic",   "clever",   "clinic",   "clockwork",
+    "cobalt",   "cobra",   "cocoa",    "coconut",   "comet",     "compass",  "concert",  "condor",
+    "confetti", "console", "copper",   "coral",     "cosmic",    "cottage",  "cougar",   "coyote",
+    "crayon",   "cricket", "crimson",  "crossover", "crumble",   "crystal",  "cubic",    "cupcake",
