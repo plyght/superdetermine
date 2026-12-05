@@ -285,7 +285,7 @@ const sections = [_]Section{
             },
         },
         .{ .name = "rewind", .alias = "rw", .args = "<ref>", .desc = "rewind to any @ref (--dry-run)" },
-        .{ .name = "moments", .alias = "mo", .args = "[-n N] [--path f]", .desc = "captured states, their age and their verdicts" },
+        .{ .name = "moments", .alias = "mo", .args = "[-n N] [--path f] [--json]", .desc = "captured states, their age and their verdicts" },
         .{
             .name = "grade",
             .alias = "gd",
@@ -831,7 +831,11 @@ fn run(init: std.process.Init) !void {
     } else if (eq(cmd, "serve")) {
         try cmdServe(io, alloc, w, rest);
     } else if (eq(cmd, "fetch")) {
-        try cmdFetch(io, alloc, w, rest);
+        const code = try cmdFetch(io, alloc, w, rest);
+        if (code != 0) {
+            try w.flush();
+            std.process.exit(code);
+        }
     } else if (eq(cmd, "mesh")) {
         try cmdMesh(io, alloc, w, rest);
     } else if (eq(cmd, "watch")) {
@@ -4764,14 +4768,14 @@ fn cmdServe(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
     try net.serve(&s, port);
 }
 
-fn cmdFetch(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []const []const u8) !void {
+fn cmdFetch(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []const []const u8) !u8 {
     if (rest.len < 1) {
         try w.writeAll("usage: sdt fetch <src-repo-dir> [path-prefix]\n");
         try w.writeAll("       sdt fetch --all              fetch every chunk a thin store lacks, and stop being thin\n");
-        return;
+        return 2;
     }
     if (eq(rest[0], "--all")) return fetchAll(io, alloc, w);
-    var s = (try openRepo(io, alloc, w)) orelse return;
+    var s = (try openRepo(io, alloc, w)) orelse return 1;
     defer s.deinit();
     resolveOps(alloc, &s);
     const branch = try s.headBranch();
@@ -4779,7 +4783,7 @@ fn cmdFetch(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
     const prefix = if (rest.len >= 2) rest[1] else "";
     const change = net.fetchSparse(&s, rest[0], branch, prefix) catch |e| {
         try w.print("fetch failed: {s}\n", .{@errorName(e)});
-        return;
+        return 1;
     };
     var buf: [Oid.len * 2]u8 = undefined;
     if (prefix.len == 0) {
@@ -4787,14 +4791,15 @@ fn cmdFetch(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
     } else {
         try w.print("sparse-fetched {s}: only paths under '{s}' ({s})\n", .{ shortHex(change, &buf), prefix, branch });
     }
+    return 0;
 }
 
-fn fetchAll(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
-    var s = (try openRepo(io, alloc, w)) orelse return;
+fn fetchAll(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer) !u8 {
+    var s = (try openRepo(io, alloc, w)) orelse return 1;
     defer s.deinit();
     if (!s.thin) {
         try w.writeAll("this store is not thin; it already holds everything it references\n");
-        return;
+        return 0;
     }
     const got = try lazy.fetchAll(&s, alloc);
     try config.set(&s, lazy.thin_key, "false");
@@ -4804,6 +4809,7 @@ fn fetchAll(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
         ui.on(.green), ui.check,                          ui.off(),
         got.objects,   if (got.objects == 1) "" else "s", ui.humanBytes(got.bytes, &buf),
     });
+    return 0;
 }
 
 fn meshUsage(w: *std.Io.Writer) !void {
@@ -5290,6 +5296,7 @@ fn blobAt(s: *Store, m: moment.Moment, path: []const u8) ?Oid {
 fn cmdMoments(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []const []const u8) !void {
     var s = (try openRepo(io, alloc, w)) orelse return;
     defer s.deinit();
+    const json = hasFlag(rest, "--json");
 
     var limit: usize = 20;
     if (flagValue(rest, "-n", "--number").len != 0) {
@@ -5310,8 +5317,12 @@ fn cmdMoments(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []c
         moment.freeMoments(alloc, all);
     };
     if (all.len == 0) {
-        try w.writeAll("no moments captured yet\n");
-        try ui.hint(w, "run `sdt grade --once`, or `sdt watch`, to start capturing");
+        if (json) {
+            try w.writeAll("[]\n");
+        } else {
+            try w.writeAll("no moments captured yet\n");
+            try ui.hint(w, "run `sdt grade --once`, or `sdt watch`, to start capturing");
+        }
         return;
     }
 
@@ -5334,13 +5345,16 @@ fn cmdMoments(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []c
             if (moved) try picked.append(alloc, m);
         }
         if (picked.items.len == 0) {
-            try w.print("no captured moment holds a version of {s}\n", .{path_filter});
+            if (json) try w.writeAll("[]\n") else try w.print("no captured moment holds a version of {s}\n", .{path_filter});
             return;
         }
         rows = picked.items;
     }
     rows = rows[rows.len - @min(rows.len, limit) ..];
-    if (rows.len == 0) return;
+    if (rows.len == 0) {
+        if (json) try w.writeAll("[]\n");
+        return;
+    }
 
     const set = checks.settings(&s, alloc);
     defer set.deinit(alloc);
@@ -5350,10 +5364,36 @@ fn cmdMoments(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []c
     }, rows);
     defer ix.deinit();
 
+    if (json) {
+        const fast = verdict.commandHash(set.command(.fast));
+        const full = verdict.commandHash(set.command(.full));
+        try w.writeByte('[');
+        for (rows, 0..) |m, i| {
+            if (i != 0) try w.writeByte(',');
+            try writeMomentJson(w, m, ix.best(m.full_tree, fast, full));
+        }
+        try w.writeAll("]\n");
+        return;
+    }
+
     const now_ms = nowMillis(io);
     for (rows) |m| {
         try writeMomentRow(w, &ix, set, now_ms, m);
         try w.writeAll("\n");
+    }
+}
+
+fn writeMomentJson(w: *std.Io.Writer, m: moment.Moment, v: ?verdict.Verdict) !void {
+    var id_hex: [16]u8 = undefined;
+    var tree_hex: [Oid.len * 2]u8 = undefined;
+    try w.print("{{\"id\":\"{s}\",\"timestamp_ms\":{d},\"tree\":\"{s}\",\"cause\":\"{s}\",\"branch\":", .{ m.shortId(&id_hex), m.ms, m.full_tree.toHex(&tree_hex), m.cause.label() });
+    try writeJsonString(w, m.branch);
+    if (v) |got| {
+        try w.print(",\"verdict\":{{\"result\":\"{s}\",\"tier\":\"{s}\",\"warrant\":{{\"independence\":\"{s}\",\"relevance_hit\":{d},\"relevance_total\":{d},\"discrimination\":\"{s}\",\"hollow\":{s}}}}}}}", .{
+            got.result.label(), got.tier.label(), got.independence.label(), got.relevance_hit, got.relevance_total, got.discrimination.label(), if (got.isHollow()) "true" else "false",
+        });
+    } else {
+        try w.writeAll(",\"verdict\":null}");
     }
 }
 
@@ -9823,6 +9863,104 @@ test "restore --at refuses a path the state never held rather than deleting it" 
     const still = try f.read("later.txt");
     defer alloc.free(still);
     try std.testing.expectEqualStrings("added afterwards\n", still);
+}
+
+test "moments JSON lists captured states and applies the file filter before the limit" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var f = try CliFixture.init();
+    defer f.deinit();
+
+    try cmdMoments(io, alloc, f.w(), &.{"--json"});
+    try std.testing.expectEqualStrings("[]\n", f.said());
+    f.clear();
+
+    try config.set(&f.store, "checks.full", "true");
+    try f.write("file.txt", "initial\n");
+    const first = (try moment.capture(&f.store, f.root, .poll, .{})).captured;
+    defer alloc.free(first.branch);
+    try verdict.record(&f.store, .{
+        .tree = first.full_tree,
+        .tier = .full,
+        .command = verdict.commandHash("true"),
+        .result = .green,
+        .exit_code = 0,
+        .duration_ms = 1,
+        .ms = first.ms,
+        .readset = Oid.zero(),
+    });
+    try f.write("file.txt", "next\n");
+    const second = (try moment.capture(&f.store, f.root, .save, .{})).captured;
+    defer alloc.free(second.branch);
+    try f.write("other.txt", "unrelated\n");
+    const third = (try moment.capture(&f.store, f.root, .poll, .{})).captured;
+    defer alloc.free(third.branch);
+
+    try cmdMoments(io, alloc, f.w(), &.{"--json"});
+    const all = try std.json.parseFromSlice(std.json.Value, alloc, f.said(), .{});
+    defer all.deinit();
+    try std.testing.expectEqual(@as(usize, 3), all.value.array.items.len);
+    const initial = all.value.array.items[0].object;
+    var id_hex: [16]u8 = undefined;
+    var tree_hex: [Oid.len * 2]u8 = undefined;
+    try std.testing.expectEqualStrings(first.shortId(&id_hex), initial.get("id").?.string);
+    try std.testing.expectEqual(first.ms, initial.get("timestamp_ms").?.integer);
+    try std.testing.expectEqualStrings(first.full_tree.toHex(&tree_hex), initial.get("tree").?.string);
+    try std.testing.expectEqualStrings(first.branch, initial.get("branch").?.string);
+    const recorded = initial.get("verdict").?.object;
+    try std.testing.expectEqualStrings("green", recorded.get("result").?.string);
+    try std.testing.expectEqualStrings("full", recorded.get("tier").?.string);
+
+    f.clear();
+    try cmdMoments(io, alloc, f.w(), &.{ "--json", "--path", "file.txt", "-n", "1" });
+    const filtered = try std.json.parseFromSlice(std.json.Value, alloc, f.said(), .{});
+    defer filtered.deinit();
+    try std.testing.expectEqual(@as(usize, 1), filtered.value.array.items.len);
+    const latest = filtered.value.array.items[0].object;
+    try std.testing.expectEqualStrings(second.shortId(&id_hex), latest.get("id").?.string);
+    try std.testing.expectEqualStrings("save", latest.get("cause").?.string);
+    try std.testing.expect(latest.get("verdict").? == .null);
+
+    f.clear();
+    try cmdMoments(io, alloc, f.w(), &.{ "--json", "--path", "missing.txt" });
+    try std.testing.expectEqualStrings("[]\n", f.said());
+    f.clear();
+    try cmdMoments(io, alloc, f.w(), &.{ "--json", "-n", "0" });
+    try std.testing.expectEqualStrings("[]\n", f.said());
+}
+
+test "fetch accepts a repository root and reports a failed fetch" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var f = try CliFixture.init();
+    defer f.deinit();
+
+    try f.tmp.dir.createDirPath(io, "peer");
+    var peer = try f.tmp.dir.openDir(io, "peer", .{ .iterate = true });
+    defer peer.close(io);
+    var source = try Store.init(io, alloc, peer);
+    defer source.deinit();
+    try peer.writeFile(io, .{ .sub_path = "only.txt", .data = "fetched\n" });
+    const source_tip = try workspace.snapshot(&source, peer, "T <t@e.com>", "peer", 1_700_000_000);
+
+    try std.testing.expectEqual(@as(u8, 0), try cmdFetch(io, alloc, f.w(), &.{ "../peer", "only.txt" }));
+    try std.testing.expect(std.mem.startsWith(u8, f.said(), "sparse-fetched "));
+    try std.testing.expect(source_tip.eql(try f.tip()));
+    f.clear();
+    try cmdCat(io, alloc, f.w(), &.{"@save:only.txt"});
+    try std.testing.expectEqualStrings("fetched\n", f.said());
+
+    f.clear();
+    try std.testing.expectEqual(@as(u8, 0), try cmdFetch(io, alloc, f.w(), &.{ "../peer/.sdt", "only.txt" }));
+    try std.testing.expect(std.mem.startsWith(u8, f.said(), "sparse-fetched "));
+
+    f.clear();
+    try std.testing.expectEqual(@as(u8, 1), try cmdFetch(io, alloc, f.w(), &.{ "../missing", "only.txt" }));
+    try std.testing.expect(std.mem.startsWith(u8, f.said(), "fetch failed: "));
+
+    f.clear();
+    try std.testing.expectEqual(@as(u8, 2), try cmdFetch(io, alloc, f.w(), &.{}));
+    try std.testing.expect(std.mem.startsWith(u8, f.said(), "usage: sdt fetch "));
 }
 
 test "cat reads a file out of a change without touching the working tree" {

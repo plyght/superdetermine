@@ -600,6 +600,7 @@ pub const RunOutcome = struct {
     exit_code: i32,
     duration_ms: u32,
     outcome: verdict.Outcome = .pass,
+    started: bool = false,
 
     pub fn result(self: RunOutcome) verdict.Result {
         return self.outcome.result();
@@ -725,6 +726,7 @@ pub fn run(
         .exit_code = exitCode(status),
         .duration_ms = elapsed_ms,
         .outcome = classify(status, timed_out),
+        .started = true,
     };
 }
 

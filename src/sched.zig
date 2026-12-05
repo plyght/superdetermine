@@ -340,11 +340,12 @@ fn gradeTick(ctx: grade.Context, set: Settings, awake_started: std.Io.Timestamp,
     // Trigger 1, necessary: the head, now that the tree is quiet.
     const head = (try moment.last(store, alloc)) orelse return;
     defer alloc.free(head.branch);
-    const head_v = grade.gradeState(ctx, head, tier) catch |err| {
+    const head_grade = grade.gradeStateWithRun(ctx, head, tier) catch |err| {
         if (err == error.NoSpaceLeft or err == error.DiskQuota) out.skipped = "the grading workspace ran out of disk space";
         return;
     };
-    if (head_v.duration_ms != 0) out.graded += 1;
+    if (head_grade.started) out.graded += 1;
+    const head_v = head_grade.verdict;
     if (!head_v.outcome.cacheable()) return;
 
     var extra = ctx;
@@ -416,8 +417,8 @@ fn gradeTick(ctx: grade.Context, set: Settings, awake_started: std.Io.Timestamp,
     // Trigger 3, opportunistic: spare capacity only, and only the single most
     // informative state available.
     if (grade.largestUngradedMidpoint(ctx, all, index, tier)) |mid| {
-        const v = grade.gradeState(extra, all[mid], tier) catch return;
-        if (v.duration_ms != 0) out.graded += 1;
+        const graded = grade.gradeStateWithRun(extra, all[mid], tier) catch return;
+        if (graded.started) out.graded += 1;
     }
 }
 
@@ -1215,6 +1216,36 @@ test "a tick with no checks configured still captures and stays quiet" {
     const r = try tick(&store, work, ctx, .{ .enabled = true, .keyframe_interval = 4 }, .{ .battery_floor = 0 });
     try testing.expect(r.captured);
     try testing.expectEqual(@as(usize, 0), r.graded);
+}
+
+test "a cached grade does not count as a new check run" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var work = try tmp.dir.createDirPathOpen(io, "repo", .{ .open_options = .{ .iterate = true } });
+    defer work.close(io);
+    var store = try Store.init(io, alloc, work);
+    defer store.deinit();
+    const scratch = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(scratch);
+    try work.writeFile(io, .{ .sub_path = "a.txt", .data = "passing" });
+
+    const ctx = grade.Context{
+        .store = &store,
+        .work_dir = work,
+        .alloc = alloc,
+        .set = .{ .enabled = true, .full = "echo run >> ../runs.log" },
+        .rules = .{},
+        .scratch_parent = scratch,
+    };
+    const first = try tick(&store, work, ctx, .{}, .{ .battery_floor = 0 });
+    const second = try tick(&store, work, ctx, .{}, .{ .battery_floor = 0 });
+    try testing.expectEqual(@as(usize, 1), first.graded);
+    try testing.expectEqual(@as(usize, 0), second.graded);
+    const runs = try tmp.dir.readFileAlloc(io, "runs.log", alloc, .limited(1024));
+    defer alloc.free(runs);
+    try testing.expectEqualStrings("run\n", runs);
 }
 
 test "a lone green moment can still cut a change" {

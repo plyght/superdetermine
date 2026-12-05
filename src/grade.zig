@@ -243,10 +243,19 @@ pub fn gradeState(
     m: Moment,
     tier: verdict.Tier,
 ) !verdict.Verdict {
+    return (try gradeStateWithRun(ctx, m, tier)).verdict;
+}
+
+pub const StateRun = struct {
+    verdict: verdict.Verdict,
+    started: bool = false,
+};
+
+pub fn gradeStateWithRun(ctx: Context, m: Moment, tier: verdict.Tier) !StateRun {
     return gradeStateWithHistory(ctx, m, tier, null);
 }
 
-fn gradeStateWithHistory(ctx: Context, m: Moment, tier: verdict.Tier, history: ?[]const Moment) !verdict.Verdict {
+fn gradeStateWithHistory(ctx: Context, m: Moment, tier: verdict.Tier, history: ?[]const Moment) !StateRun {
     const alloc = ctx.alloc;
     if (!ctx.set.has(tier)) return checks.Error.NoCheckConfigured;
     if (remainingMs(ctx) <= 0) return error.GradeBudgetExhausted;
@@ -257,13 +266,13 @@ fn gradeStateWithHistory(ctx: Context, m: Moment, tier: verdict.Tier, history: ?
 
     var now = nowMillis(ctx.store.io);
     const key = cacheKey(ctx, m.full_tree, tier, inputs_oid);
-    if (try verdict.lookupFresh(ctx.store, alloc, key, now, ctx.set.fresh_ms)) |cached| return cached;
+    if (try verdict.lookupFresh(ctx.store, alloc, key, now, ctx.set.fresh_ms)) |cached| return .{ .verdict = cached };
 
     // Layer 1b: the same question one step further out. Layer 1 asked whether
     // the answer already exists; this asks whether somebody is already getting
     // it. It sits after the cache lookup and not before, so a peer that holds
     // the verdict never waits for a single millisecond.
-    if (try awaitClaimant(ctx, key)) |shared| return shared;
+    if (try awaitClaimant(ctx, key)) |shared| return .{ .verdict = shared };
     // A wait that ended in nothing still consumed wall clock, and everything
     // below dates a run against `now`.
     now = nowMillis(ctx.store.io);
@@ -305,7 +314,7 @@ fn gradeStateWithHistory(ctx: Context, m: Moment, tier: verdict.Tier, history: ?
                     carried.ms = m.ms;
                     carried.duration_ms = 0;
                     try verdict.record(ctx.store, carried);
-                    return carried;
+                    return .{ .verdict = carried };
                 }
             } else |_| {}
         }
@@ -360,7 +369,7 @@ fn gradeStateWithHistory(ctx: Context, m: Moment, tier: verdict.Tier, history: ?
     // A run that never reached a decision is not a verdict about anything, so
     // it is neither recorded nor worth spending a discrimination probe on. It
     // is still returned, because the caller has to be told what happened.
-    if (!v.outcome.cacheable()) return v;
+    if (!v.outcome.cacheable()) return .{ .verdict = v, .started = outcome.started };
 
     // Discrimination costs one run and is only worth asking when the check
     // itself changed. Memoized through the same verdict cache as everything
@@ -371,7 +380,7 @@ fn gradeStateWithHistory(ctx: Context, m: Moment, tier: verdict.Tier, history: ?
 
     try verdict.record(ctx.store, v);
     _ = resolution.promote(ctx.store, ctx.alloc, v) catch 0;
-    return v;
+    return .{ .verdict = v, .started = outcome.started };
 }
 
 pub fn gradeChange(
@@ -608,8 +617,9 @@ pub fn bisect(
 
     while (hi - lo > 1 and remainingMs(ctx) > 0) {
         const mid = lo + (hi - lo) / 2;
-        const v = gradeStateWithHistory(ctx, moments[mid], tier, moments) catch break;
-        if (v.duration_ms != 0) runs += 1;
+        const graded = gradeStateWithHistory(ctx, moments[mid], tier, moments) catch break;
+        if (graded.started) runs += 1;
+        const v = graded.verdict;
         // A midpoint that timed out or was killed said nothing about itself, and
         // reading it as red would move the boundary to a state never measured.
         // Stop with the interval still honest instead.

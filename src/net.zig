@@ -22,6 +22,20 @@ fn openGrDir(io: std.Io, alloc: std.mem.Allocator, gr_dir: []const u8) !Store {
     return .{ .io = io, .alloc = alloc, .root = root };
 }
 
+fn openFetchSource(io: std.Io, alloc: std.mem.Allocator, path: []const u8) !Store {
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    errdefer dir.close(io);
+    if (Store.open(io, alloc, dir)) |source| {
+        dir.close(io);
+        return source;
+    } else |_| {}
+    dir.access(io, "HEAD", .{}) catch |err| switch (err) {
+        error.FileNotFound => return Store.Error.NotARepo,
+        else => return err,
+    };
+    return .{ .io = io, .alloc = alloc, .root = dir };
+}
+
 /// Copy one object's raw bytes from `from` to `to` if not already present.
 fn copyObject(from: anytype, to: *Store, o: Oid) !void {
     if (to.has(o)) return;
@@ -114,7 +128,7 @@ fn copyTree(from: anytype, to: *Store, tree_id: Oid, prefix: []const u8) !void {
 /// from the source repo at `src_gr_dir` into `dst`. Empty prefix = everything.
 /// `dst` ends up with a genuinely partial tree. Returns the change Oid.
 pub fn fetchSparse(dst: *Store, src_gr_dir: []const u8, branch: []const u8, path_prefix: []const u8) !Oid {
-    var src = try openGrDir(dst.io, dst.alloc, src_gr_dir);
+    var src = try openFetchSource(dst.io, dst.alloc, src_gr_dir);
     defer src.deinit();
     return transfer(&src, dst, branch, path_prefix);
 }
