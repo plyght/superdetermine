@@ -1135,4 +1135,4 @@ test "mismatched codes fail key confirmation over a live rendezvous" {
     try testing.expectEqual(@as(?anyerror, Error.ConfirmationFailed), rx_out.err);
     try testing.expect(tx_out.err != null);
 }
-      repository/exact   @8beef77874d4ab9798b9c9a25d922ca2770ddc0bc3e796c19be871376d1f1282    
+      repository/exact   @0dd76d7ee5d14a90c9f979aed4a28f9d57ab276d09b0f192c54b278f0c626b55    
