@@ -516,9 +516,12 @@ fn threeWayMerge(alloc: std.mem.Allocator, base_text: []const u8, ours_text: []c
 /// tips as parents. Updates `into_branch`. Returns the result (conflict paths
 /// included) so the caller can warn; conflict markers live in the files.
 pub fn merge(store: *Store, alloc: std.mem.Allocator, into_branch: []const u8, from_branch: []const u8, author: []const u8, timestamp: i64) !MergeResult {
-    const into_tip = try store.readRef(into_branch);
     const from_tip = try store.readRef(from_branch);
+    return mergeTip(store, alloc, into_branch, from_branch, from_tip, author, timestamp);
+}
 
+pub fn mergeTip(store: *Store, alloc: std.mem.Allocator, into_branch: []const u8, from_branch: []const u8, from_tip: Oid, author: []const u8, timestamp: i64) !MergeResult {
+    const into_tip = try store.readRef(into_branch);
     const into_change = try store.readChange(into_tip);
     defer object.freeChange(alloc, into_change);
     const from_change = try store.readChange(from_tip);

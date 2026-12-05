@@ -419,11 +419,15 @@ pub fn checkout(store: *Store, dest_dir: std.Io.Dir, from_tree: ?Oid, to_tree: O
             cached = null;
             cached = .{ .blob = e.blob, .data = try store.readFileContent(e.blob) };
         }
+        if (e.mode == .symlink) {
+            try checkoutLink(io, dest_dir, e.path, cached.?.data);
+            continue;
+        }
         const file: std.Io.Dir.WriteFileOptions = .{ .sub_path = e.path, .data = cached.?.data };
-        dest_dir.writeFile(io, file) catch |err| {
+        writeCheckoutFile(io, dest_dir, file) catch |err| {
             if (err != error.FileNotFound or parent == null) return err;
             try dest_dir.createDirPath(io, parent.?);
-            try dest_dir.writeFile(io, file);
+            try writeCheckoutFile(io, dest_dir, file);
         };
     }
 
@@ -431,6 +435,41 @@ pub fn checkout(store: *Store, dest_dir: std.Io.Dir, from_tree: ?Oid, to_tree: O
         if (want.contains(e.path)) continue;
         pruneEmptyDirs(io, dest_dir, e.path);
     };
+}
+
+fn checkoutLink(io: std.Io, dest_dir: std.Io.Dir, path: []const u8, target: []const u8) !void {
+    var existing: [std.fs.max_path_bytes]u8 = undefined;
+    if (dest_dir.readLink(io, path, &existing)) |length| {
+        if (std.mem.eql(u8, existing[0..length], target)) return;
+    } else |err| switch (err) {
+        error.NotLink => {},
+        error.FileNotFound => {
+            if (dest_dir.symLink(io, target, path, .{})) return else |create_err| {
+                if (create_err != error.PathAlreadyExists) return create_err;
+            }
+        },
+        else => return err,
+    }
+    var salt: [8]u8 = undefined;
+    io.random(&salt);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const parent = std.fs.path.dirnamePosix(path);
+    const temporary = try std.fmt.bufPrint(&buffer, "{s}{s}.sdt-link-{x}", .{ parent orelse "", if (parent != null) "/" else "", salt });
+    try dest_dir.symLink(io, target, temporary, .{});
+    errdefer dest_dir.deleteFile(io, temporary) catch {};
+    try dest_dir.rename(temporary, dest_dir, path, io);
+}
+
+fn writeCheckoutFile(io: std.Io, dest_dir: std.Io.Dir, options: std.Io.Dir.WriteFileOptions) !void {
+    if (dest_dir.statFile(io, options.sub_path, .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind == .sym_link) {
+            var file = try dest_dir.createFileAtomic(io, options.sub_path, .{ .replace = true, .permissions = options.flags.permissions });
+            defer file.deinit(io);
+            try file.file.writeStreamingAll(io, options.data);
+            return file.replace(io);
+        }
+    } else |err| if (err != error.FileNotFound) return err;
+    try dest_dir.writeFile(io, options);
 }
 
 fn writeUnsealed(store: *Store, dest_dir: std.Io.Dir, e: object.TreeEntry, k: seal.RepoKey) !void {
@@ -443,7 +482,7 @@ fn writeUnsealed(store: *Store, dest_dir: std.Io.Dir, e: object.TreeEntry, k: se
     if (std.fs.path.dirnamePosix(e.path)) |dir| {
         try dest_dir.createDirPath(io, dir);
     }
-    try dest_dir.writeFile(io, .{
+    try writeCheckoutFile(io, dest_dir, .{
         .sub_path = e.path,
         .data = plain,
         .flags = .{ .permissions = .fromMode(0o600) },
@@ -484,7 +523,8 @@ pub fn restoreFile(store: *Store, work_dir: std.Io.Dir, rel_path: []const u8) !v
             if (std.fs.path.dirnamePosix(rel_path)) |dir| {
                 try work_dir.createDirPath(io, dir);
             }
-            try work_dir.writeFile(io, .{ .sub_path = rel_path, .data = data });
+            if (e.mode == .symlink) return checkoutLink(io, work_dir, rel_path, data);
+            try writeCheckoutFile(io, work_dir, .{ .sub_path = rel_path, .data = data });
             return;
         }
     }
@@ -723,6 +763,48 @@ test "a sealed source never enters the tree and its sealed form always does" {
     const back = try work.readFileAlloc(io, ".env", alloc, .unlimited);
     defer alloc.free(back);
     try testing.expectEqualStrings("API_KEY=sk-live-1\n", back);
+}
+
+test "checkout replaces symlinks without writing through them" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "out");
+    var work = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+    defer work.close(io);
+    var out = try tmp.dir.openDir(io, "out", .{});
+    defer out.close(io);
+
+    try work.writeFile(io, .{ .sub_path = "a-target", .data = "target contents" });
+    try work.symLink(io, "a-target", "z-link", .{});
+    const linked = try store.readChange(try snapshot(&store, work, "Author <a@b>", "link", 1));
+    defer object.freeChange(alloc, linked);
+    try out.writeFile(io, .{ .sub_path = "z-link", .data = "regular file" });
+    try materialize(&store, linked.tree, out);
+    try materialize(&store, linked.tree, out);
+    var link_target: [64]u8 = undefined;
+    const length = try out.readLink(io, "z-link", &link_target);
+    try testing.expectEqualStrings("a-target", link_target[0..length]);
+    const first_target = try out.readFileAlloc(io, "a-target", alloc, .unlimited);
+    defer alloc.free(first_target);
+    try testing.expectEqualStrings("target contents", first_target);
+
+    try work.deleteFile(io, "z-link");
+    try work.writeFile(io, .{ .sub_path = "z-link", .data = "regular replacement" });
+    const regular = try store.readChange(try snapshot(&store, work, "Author <a@b>", "file", 2));
+    defer object.freeChange(alloc, regular);
+    try checkout(&store, out, linked.tree, regular.tree);
+    try testing.expectEqual(std.Io.File.Kind.file, (try out.statFile(io, "z-link", .{ .follow_symlinks = false })).kind);
+    const replacement = try out.readFileAlloc(io, "z-link", alloc, .unlimited);
+    defer alloc.free(replacement);
+    try testing.expectEqualStrings("regular replacement", replacement);
+    const second_target = try out.readFileAlloc(io, "a-target", alloc, .unlimited);
+    defer alloc.free(second_target);
+    try testing.expectEqualStrings("target contents", second_target);
 }
 
 test "restoreFile discards local edits to one file" {

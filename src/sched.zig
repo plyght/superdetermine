@@ -42,6 +42,7 @@ const Oid = oid.Oid;
 pub const stamp_path = "moments/last-tick";
 pub const lock_path = "moments/tick.lock";
 const grade_lock_path = "moments/grade.lock";
+const freshness_lock_path = "moments/freshness.lock";
 const import_retry_path = "moments/git-import-retry";
 const import_slice_ms = 750;
 const import_retry_ms = 30_000;
@@ -205,6 +206,7 @@ fn reap(store: *Store, work_dir: std.Io.Dir) void {
     store.root.deleteFile(io, lock_path) catch {};
     store.root.deleteFile(io, stamp_path) catch {};
     store.root.deleteFile(io, grade_lock_path) catch {};
+    store.root.deleteFile(io, freshness_lock_path) catch {};
     store.root.deleteFile(io, import_retry_path) catch {};
     store.root.deleteDir(io, "moments") catch {};
     work_dir.deleteDir(io, store_mod.dir_name) catch {};
@@ -260,7 +262,10 @@ fn tickInner(
 ) !TickResult {
     const started = std.Io.Clock.now(.awake, store.io);
     var out = try captureTick(store, work_dir, mset, set.background_import);
-    if (out.skipped == null) try gradeTick(ctx, set, started, false, &out);
+    if (out.skipped == null) {
+        out.freshened = freshen(store, store.alloc) catch false;
+        try gradeTick(ctx, set, started, false, &out);
+    }
     return out;
 }
 
@@ -279,20 +284,9 @@ fn captureTick(store: *Store, work_dir: std.Io.Dir, mset: moment.Settings, backg
     // Stamp before the work, not after: a tick that takes two minutes must not
     // leave every other invocation in that window thinking a tick is overdue.
     const started = nowMillis(io);
-    writeStamp(store, started);
+    if (!background_import) writeStamp(store, started);
 
     var out = TickResult{};
-
-    // Freshness rides the tick rather than any interactive command.
-    //
-    // The design calls for a refs-only probe fired concurrently with a
-    // command's real work. Doing that from `sdt status` would mean either
-    // blocking on the network or spawning a process behind the user's back,
-    // and the hard rule is that no interactive command gets slower. The tick
-    // is already background, already rate-limited, and already the thing that
-    // runs when the tree moves, so the probe lives here and every command
-    // reads the recorded answer for free.
-    out.freshened = freshen(store, alloc) catch false;
 
     const facade_path: ?[]u8 = if (git.colocatedSyncOn(store, work_dir))
         work_dir.realPathFileAlloc(io, ".", alloc) catch null
@@ -317,6 +311,7 @@ fn captureTick(store: *Store, work_dir: std.Io.Dir, mset: moment.Settings, backg
         out.captured = true;
         alloc.free(cap.captured.branch);
     }
+    if (background_import and (out.captured or out.absorbed != null)) writeStamp(store, started);
 
     return out;
 }
@@ -449,6 +444,15 @@ fn loadGradeIndex(ctx: grade.Context, tier: verdict.Tier, moments: []const momen
 /// the work rather than an event someone has to notice, because every captured
 /// moment can be compared against the refs it was written on top of.
 fn freshen(store: *Store, alloc: std.mem.Allocator) !bool {
+    // Freshness rides the tick rather than any interactive command.
+    //
+    // The design calls for a refs-only probe fired concurrently with a
+    // command's real work. Doing that from `sdt status` would mean either
+    // blocking on the network or spawning a process behind the user's back,
+    // and the hard rule is that no interactive command gets slower. The tick
+    // is already background, already rate-limited, and already the thing that
+    // runs when the tree moves, so the probe lives here and every command
+    // reads the recorded answer for free.
     const set = freshness.settings(store, alloc);
     if (!freshness.shouldFreshen(store, alloc, set)) return false;
 
@@ -456,8 +460,13 @@ fn freshen(store: *Store, alloc: std.mem.Allocator) !bool {
     defer alloc.free(url);
     if (url.len == 0) return false;
 
+    const lock = (try fileLock(store.io, store.root, freshness_lock_path, true)) orelse return false;
+    defer lock.release();
+    if (!alive(store) or !freshness.shouldFreshen(store, alloc, set)) return false;
+
     const refs = freshness.fetchRefsOnly(alloc, url) catch return false;
     defer refs.deinit(alloc);
+    if (!alive(store)) return false;
     try freshness.record(store, "origin", refs, nowMillis(store.io));
     return true;
 }
@@ -568,6 +577,7 @@ pub fn background(store: *Store, work_dir: std.Io.Dir, mset: moment.Settings) !v
     if (r.skipped != null) return;
     const io = store.io;
     const alloc = store.alloc;
+    _ = freshen(store, alloc) catch false;
     const set = checks.settings(store, alloc);
     defer set.deinit(alloc);
     if (!set.enabled or (!set.has(.full) and !set.has(.fast))) return;
@@ -660,9 +670,8 @@ pub fn agentPlist(
         \\    <string>grade</string>
         \\    <string>--once</string>
         \\  </array>
-        \\  <key>WorkingDirectory</key><string>{s}</string>
         \\  <key>EnvironmentVariables</key>
-        \\  <dict><key>PATH</key><string>{s}</string></dict>
+        \\  <dict><key>PATH</key><string>{s}</string><key>SDT_WATCH_REPO</key><string>{s}</string></dict>
         \\  <key>WatchPaths</key>
         \\  <array><string>{s}</string><string>{s}/.git</string></array>
         \\  <key>ThrottleInterval</key><integer>{d}</integer>
@@ -673,7 +682,7 @@ pub fn agentPlist(
         \\</dict>
         \\</plist>
         \\
-    , .{ label, gr_abs, repo_abs, installPath(), repo_abs, repo_abs, @divTrunc(set.min_interval_ms, 1000) });
+    , .{ label, gr_abs, installPath(), repo_abs, repo_abs, repo_abs, @divTrunc(set.min_interval_ms, 1000) });
 }
 
 pub const AgentStatus = enum { unsupported, not_installed, installed };
@@ -838,6 +847,12 @@ pub fn install(
     const uid = std.c.getuid();
     const spec = try std.fmt.allocPrint(alloc, "gui/{d}/{s}", .{ uid, label });
     defer alloc.free(spec);
+    var repo = try std.Io.Dir.openDirAbsolute(io, repo_abs, .{});
+    defer repo.close(io);
+    var sdt_dir = try repo.openDir(io, store_mod.dir_name, .{});
+    defer sdt_dir.close(io);
+    const lock = (try fileLock(io, sdt_dir, "agent-install.lock", false)).?;
+    defer lock.release();
     const matches = try agentPlistMatches(io, alloc, .cwd(), path, body);
     if (matches and try launchctlLoaded(io, spec)) return;
 
@@ -896,19 +911,29 @@ pub fn prune(io: std.Io, alloc: std.mem.Allocator) usize {
 
         const body = dir.readFileAlloc(io, entry.name, alloc, .unlimited) catch continue;
         defer alloc.free(body);
-        const work = plistString(body, "WorkingDirectory") orelse continue;
-
-        const repo_dir = std.Io.Dir.cwd().openDir(io, work, .{}) catch {
-            if (!definitelyGone(io, work)) continue;
-            if (evict(io, alloc, dir, entry.name, uid)) removed += 1;
-            continue;
-        };
-        var repo_dir_mut = repo_dir;
-        defer repo_dir_mut.close(io);
-        if (repo_dir_mut.access(io, store_mod.dir_name, .{})) |_| continue else |_| {}
+        const work = plistString(body, "SDT_WATCH_REPO") orelse plistString(body, "WorkingDirectory") orelse continue;
+        if (!watchedRepoGone(io, work)) continue;
         if (evict(io, alloc, dir, entry.name, uid)) removed += 1;
     }
     return removed;
+}
+
+fn watchedRepoGone(io: std.Io, path: []const u8) bool {
+    if (!std.fs.path.isAbsolute(path)) return false;
+    var repo = std.Io.Dir.openDirAbsolute(io, path, .{}) catch |err| return switch (err) {
+        error.FileNotFound, error.NotDir => definitelyGone(io, path),
+        else => false,
+    };
+    defer repo.close(io);
+    repo.access(io, store_mod.dir_name ++ "/HEAD", .{}) catch |err| return switch (err) {
+        error.FileNotFound => true,
+        else => false,
+    };
+    return false;
+}
+
+pub fn retireMissing(io: std.Io, alloc: std.mem.Allocator, repo_abs: []const u8) void {
+    if (watchedRepoGone(io, repo_abs)) uninstall(io, alloc, repo_abs) catch {};
 }
 
 /// Is a missing directory deleted, or merely somewhere that is not mounted
@@ -993,6 +1018,40 @@ test "unchanged launch agent plist matches exactly" {
     try testing.expect(try agentPlistMatches(io, alloc, tmp.dir, name, body));
     try testing.expect(!try agentPlistMatches(io, alloc, tmp.dir, name, "test"));
     try testing.expect(!try agentPlistMatches(io, alloc, tmp.dir, name, "test list!"));
+}
+
+test "watcher retirement requires a missing repository" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(path);
+    const missing = try std.fs.path.join(alloc, &.{ path, "missing" });
+    defer alloc.free(missing);
+
+    try testing.expect(!watchedRepoGone(io, "relative"));
+    try testing.expect(watchedRepoGone(io, missing));
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+    try testing.expect(!watchedRepoGone(io, path));
+    try store.root.deleteFile(io, "HEAD");
+    try testing.expect(watchedRepoGone(io, path));
+}
+
+test "an unchanged background capture does not write a new tick stamp" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes", .data = "capture me" });
+
+    try testing.expect((try captureTick(&store, tmp.dir, .{}, true)).captured);
+    try store.root.deleteFile(io, stamp_path);
+    try testing.expect(!(try captureTick(&store, tmp.dir, .{}, true)).captured);
+    try testing.expectError(error.FileNotFound, store.root.access(io, stamp_path, .{}));
 }
 
 test "the tick lock is exclusive and non-blocking" {
@@ -1114,6 +1173,8 @@ test "the plist watches the worktree and does not stay resident" {
     defer alloc.free(body);
 
     try testing.expect(std.mem.indexOf(u8, body, "<key>WatchPaths</key>") != null);
+    try testing.expectEqualStrings("/Users/x/repo", plistString(body, "SDT_WATCH_REPO").?);
+    try testing.expectEqual(null, plistString(body, "WorkingDirectory"));
     // launchd hands a job a bare PATH, so a check outside /usr/bin would read
     // exit 127 in the background and green in the foreground.
     try testing.expect(std.mem.indexOf(u8, body, "<key>EnvironmentVariables</key>") != null);

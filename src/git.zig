@@ -1729,14 +1729,22 @@ pub fn cloneGitOnly(
 /// Ensure `.sdt/gitmirror` exists as a real git repo and return its absolute path.
 /// Caller frees the returned slice.
 fn mirrorRepoPath(store: *Store) ![:0]u8 {
+    return namedMirrorRepoPath(store, "gitmirror");
+}
+
+fn namedMirrorRepoPath(store: *Store, name: []const u8) ![:0]u8 {
     const io = store.io;
     const alloc = store.alloc;
-    try store.root.createDirPath(io, "gitmirror");
-    const abs = try store.root.realPathFileAlloc(io, "gitmirror", alloc);
+    try store.root.createDirPath(io, name);
+    const abs = try store.root.realPathFileAlloc(io, name, alloc);
     errdefer alloc.free(abs);
     var repo: ?*c.git_repository = null;
     if (c.git_repository_open(&repo, abs.ptr) != 0) {
-        try check(c.git_repository_init(&repo, abs.ptr, 0));
+        const dir = try store.root.openDir(io, name, .{});
+        defer dir.close(io);
+        const lock = try dir.createFile(io, "init.lock", .{ .truncate = false, .lock = .exclusive });
+        defer lock.close(io);
+        if (c.git_repository_open(&repo, abs.ptr) != 0) try check(c.git_repository_init(&repo, abs.ptr, 0));
     }
     c.git_repository_free(repo);
     return abs;
@@ -1980,10 +1988,26 @@ pub fn fetchRemote(
     branch_opt: ?[]const u8,
     dest_branch: ?[]const u8,
 ) !Fetched {
+    var fetched = try fetchRemoteTip(store, remote_url, branch_opt);
+    errdefer fetched.deinit(store.alloc);
+    const head_branch = try store.headBranch();
+    defer store.alloc.free(head_branch);
+    try store.updateRef(dest_branch orelse head_branch, fetched.tip);
+    return fetched;
+}
+
+pub fn fetchRemoteTip(
+    store: *Store,
+    remote_url: []const u8,
+    branch_opt: ?[]const u8,
+) !Fetched {
     ensureInit();
     const alloc = store.alloc;
 
-    const mirror_abs = try mirrorRepoPath(store);
+    var name_buf: [96]u8 = undefined;
+    var hash_buf: [Oid.len * 2]u8 = undefined;
+    const mirror_name = try std.fmt.bufPrint(&name_buf, "apricot-fetch-git-{s}", .{Oid.ofBytes(remote_url).toHex(&hash_buf)});
+    const mirror_abs = try namedMirrorRepoPath(store, mirror_name);
     defer alloc.free(mirror_abs);
 
     const head_branch = try store.headBranch();
@@ -2009,43 +2033,43 @@ pub fn fetchRemote(
     var opts: c.git_fetch_options = undefined;
     try check(c.git_fetch_options_init(&opts, c.GIT_FETCH_OPTIONS_VERSION));
     opts.callbacks.credentials = credentialsCb;
+    opts.update_fetchhead = 0;
 
     try check(c.git_remote_fetch(remote, &strarr, &opts, null));
 
-    const chosen = (try pickFetchedBranch(store, repo, branch_opt, head_branch)) orelse {
+    const chosen = (try pickFetchedBranch(store, remote, branch_opt, head_branch)) orelse {
         return Error.GitError;
     };
-    errdefer alloc.free(chosen);
+    errdefer alloc.free(chosen.name);
 
-    const tip = try importRefTo(store, mirror_abs, chosen, dest_branch);
-    return .{ .tip = tip, .branch = chosen };
+    var revision: [40]u8 = undefined;
+    try check(c.git_oid_fmt(&revision, &chosen.id));
+    const tip = try importRefChange(store, mirror_abs, &revision);
+    return .{ .tip = tip, .branch = chosen.name };
 }
 
 /// Which branch in the mirror the pull should land. Records a message naming
 /// what the remote actually has when nothing matches, so the caller can say so.
 fn pickFetchedBranch(
     store: *Store,
-    repo: ?*c.git_repository,
+    remote: ?*c.git_remote,
     branch_opt: ?[]const u8,
     head_branch: []const u8,
-) !?[]u8 {
+) !?struct { name: []u8, id: c.git_oid } {
     const alloc = store.alloc;
 
-    var names: c.git_strarray = undefined;
-    var have_names = false;
-    if (c.git_reference_list(&names, repo) == 0) have_names = true;
-    defer if (have_names) c.git_strarray_dispose(&names);
+    var heads: [*c][*c]const c.git_remote_head = null;
+    var count: usize = 0;
+    try check(c.git_remote_ls(&heads, &count, remote));
 
-    var local: std.ArrayList([]const u8) = .empty;
+    const Head = struct { name: []const u8, id: c.git_oid };
+    var local: std.ArrayList(Head) = .empty;
     defer local.deinit(alloc);
-    if (have_names) {
-        var i: usize = 0;
-        while (i < names.count) : (i += 1) {
-            const n = std.mem.span(names.strings[i]);
-            if (!std.mem.startsWith(u8, n, "refs/heads/")) continue;
-            try local.append(alloc, n["refs/heads/".len..]);
-        }
-    }
+    if (count != 0) for (heads[0..count]) |head| {
+        const name = std.mem.span(head.*.name);
+        if (!std.mem.startsWith(u8, name, "refs/heads/")) continue;
+        try local.append(alloc, .{ .name = name["refs/heads/".len..], .id = head.*.oid });
+    };
 
     const explicit = branch_opt != null;
     var wanted: [3][]const u8 = undefined;
@@ -2063,10 +2087,10 @@ fn pickFetchedBranch(
     }
     for (wanted[0..nw]) |cand| {
         for (local.items) |have| {
-            if (std.mem.eql(u8, have, cand)) return try alloc.dupe(u8, cand);
+            if (std.mem.eql(u8, have.name, cand)) return .{ .name = try alloc.dupe(u8, cand), .id = have.id };
         }
     }
-    if (!explicit and local.items.len == 1) return try alloc.dupe(u8, local.items[0]);
+    if (!explicit and local.items.len == 1) return .{ .name = try alloc.dupe(u8, local.items[0].name), .id = local.items[0].id };
 
     var msg: std.ArrayList(u8) = .empty;
     defer msg.deinit(alloc);
@@ -2083,7 +2107,7 @@ fn pickFetchedBranch(
         try msg.appendSlice(alloc, "; it has: ");
         for (local.items, 0..) |b, i| {
             if (i != 0) try msg.appendSlice(alloc, ", ");
-            try msg.appendSlice(alloc, b);
+            try msg.appendSlice(alloc, b.name);
         }
     }
     recordError(msg.items);
@@ -4405,8 +4429,15 @@ test "fetchRemote picks a differently named remote branch" {
     defer alloc.free(branch);
     try testing.expectEqualStrings("main", branch);
 
+    var incoming = try fetchRemoteTip(&store, url, null);
+    defer incoming.deinit(alloc);
+    try testing.expectEqualStrings("master", incoming.branch);
+    try testing.expect(!store.refExists("sdt-remote"));
+    try testing.expect(!store.refExists("main"));
+
     var fetched = try fetchRemote(&store, url, null, "sdt-remote");
     defer fetched.deinit(alloc);
+    try testing.expect(fetched.tip.eql(incoming.tip));
     try testing.expectEqualStrings("master", fetched.branch);
     try testing.expect(store.refExists("sdt-remote"));
     try testing.expect(!store.refExists("main"));

@@ -46,8 +46,58 @@ pub fn transfer(from: anytype, to: *Store, branch: []const u8, prefix: []const u
     const change = try copyAndDecode(object.Change, from, to, change_oid);
     defer object.freeChange(from.alloc, change);
 
+    try copyTree(from, to, change.tree, prefix);
+    try to.updateRef(branch, change_oid);
+    return change_oid;
+}
+
+pub fn copyHistory(from: anytype, to: *Store, branch: []const u8) !Oid {
+    const tip = try from.readRef(branch);
+    const Pending = struct { id: Oid, raw: ?[]u8 = null };
+    var pending: std.ArrayList(Pending) = .empty;
+    defer {
+        for (pending.items) |entry| if (entry.raw) |raw| from.alloc.free(raw);
+        pending.deinit(from.alloc);
+    }
+    var seen: std.AutoHashMap(Oid, void) = .init(from.alloc);
+    defer seen.deinit();
+    try pending.append(from.alloc, .{ .id = tip });
+    while (pending.pop()) |entry| {
+        const id = entry.id;
+        if (entry.raw) |raw| {
+            defer from.alloc.free(raw);
+            if (!id.eql(try to.writeRaw(raw))) return Store.Error.ObjectIdMismatch;
+            continue;
+        }
+        if (id.isZero() or (try seen.getOrPut(id)).found_existing) continue;
+        const present = to.has(id);
+        const raw_alloc = if (present) to.alloc else from.alloc;
+        const raw = if (present) try to.readRawLocal(id) else try from.readRaw(id);
+        var owns_raw = true;
+        defer if (owns_raw) raw_alloc.free(raw);
+        const change = try object.Change.decode(from.alloc, raw);
+        defer object.freeChange(from.alloc, change);
+        if (present and !id.eql(tip) and to.has(change.tree)) {
+            var complete = true;
+            for (change.parents) |parent| if (!parent.isZero() and !to.has(parent)) {
+                complete = false;
+                break;
+            };
+            if (complete) continue;
+        }
+        try copyTree(from, to, change.tree, "");
+        if (!present) {
+            try pending.append(from.alloc, .{ .id = id, .raw = raw });
+            owns_raw = false;
+        }
+        for (change.parents) |parent| try pending.append(from.alloc, .{ .id = parent });
+    }
+    return tip;
+}
+
+fn copyTree(from: anytype, to: *Store, tree_id: Oid, prefix: []const u8) !void {
     // root tree object
-    const tree = try copyAndDecode(object.Tree, from, to, change.tree);
+    const tree = try copyAndDecode(object.Tree, from, to, tree_id);
     defer object.freeTree(from.alloc, tree);
 
     // blobs + chunks under the prefix
@@ -57,9 +107,6 @@ pub fn transfer(from: anytype, to: *Store, branch: []const u8, prefix: []const u
         defer from.alloc.free(blob.chunks);
         for (blob.chunks) |c| try copyObject(from, to, c);
     }
-
-    try to.updateRef(branch, change_oid);
-    return change_oid;
 }
 
 /// Pull the change + trees + the blobs/chunks under `path_prefix` for `branch`

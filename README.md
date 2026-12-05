@@ -6,7 +6,7 @@ sdt keeps your code in superposition.
 
 `sdt` grades your code. It runs the project's own check against a state, in a throwaway clone, and records the result. `sdt green` then returns the last state that passed.
 
-For that to be useful, the states have to exist. So `sdt` captures your working tree continuously from `sdt init`. There is no staging area and no stash. You never run `save` to keep your work safe.
+For that to be useful, the states have to exist. `sdt` captures your working tree when you run commands. Start `sdt watch` or opt in to background capture with `sdt init --watch` to capture edits between commands. There is no staging area and no stash.
 
 `sdt` runs beside git and pushes to GitHub. You can adopt it one step at a time.
 
@@ -26,7 +26,7 @@ Continuous capture gives you an address for each state. Grading gives you an ans
 | --- | --- |
 | **Verified history** | `sdt` runs your check against a captured state in a clone it then deletes. `sdt green` rewinds to the last state that passed. |
 | **Warranted verdicts** | Each green result names who wrote the code and the check. It also names which changed files the check read. |
-| **Continuous capture** | Starts at `sdt init`. `sdt` keeps every state of the tree as a *moment*. Each moment costs less than one kilobyte. You never type `save` to stay safe. |
+| **Continuous capture** | With `sdt init --watch` or `sdt watch`, `sdt` keeps working tree states as *moments*. Each moment costs less than one kilobyte. |
 | Content-addressed store (BLAKE3 + FastCDC) | Large files and binaries are first-class, deduped at the chunk level. No LFS. |
 | Durable by default | An acknowledged write is on the device, not in a cache a power cut empties. The barrier is spent where a name is published, so ordinary object writes stay at the speed they were. `sdt config durability fast` trades it back. |
 | Working copy is always a change | There is no staging area and no stash. `sdt save` names a boundary. It is not how `sdt` keeps your work. |
@@ -64,10 +64,10 @@ Continuous capture gives you an address for each state. Grading gives you an ans
 
 `sdt` keys each verdict by content. `sdt` therefore grades a given state one time only.
 
-Capture starts at `sdt init`. You do not turn it on, and you do not run `save` to stay safe:
+Run `sdt init --watch` to capture edits in the background on macOS. For an existing repo, use `sdt grade --on`. You can also run `sdt watch` in a terminal:
 
 ```sh
-sdt init                                  # capture starts here
+sdt init --watch                          # capture starts here
 # ... an agent runs for forty minutes and wrecks something ...
 sdt back                                  # it is still there
 ```
@@ -79,7 +79,7 @@ sdt setup                                 # asks the three questions that matter
 sdt config check "zig build test"         # or set just that one
 ```
 
-`sdt` uses no daemon. On macOS, launchd already runs. Launchd watches the worktree and starts `sdt` only after a file changes. That `sdt` process does its work and stops. Idle CPU use is zero, because no process waits. Automatic grading runs one check at a time across your repos and keeps only the newest pending state for each repo. Edits can still be captured while another repo grades. Automatic Git history imports work in short batches. On macOS, unfinished imports continue on later file changes. `sdt watch` also retries while the tree is idle, and ordinary SDT commands can still sync Git history on demand.
+`sdt` uses no daemon. When you opt in on macOS, launchd watches the worktree and starts `sdt` after a file changes. That process does its work and stops. If the watched repo is deleted, the job unregisters itself. Automatic grading runs one check at a time across your repos and keeps only the newest pending state for each repo. Edits can still be captured while another repo grades. Automatic Git history imports work in short batches. On macOS, unfinished imports continue on later file changes. `sdt watch` also retries while the tree is idle, and ordinary SDT commands can still sync Git history on demand.
 
 `sdt watch` does the same work in a terminal, if you prefer to see it.
 

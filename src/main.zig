@@ -411,7 +411,8 @@ const sections = [_]Section{
             .name = "init",
             .desc = "create a superdetermine repo here",
             .flags = &.{
-                .{ .name = "--no-watch", .desc = "skip registering a background watcher" },
+                .{ .name = "--watch", .desc = "register a background watcher" },
+                .{ .name = "--no-watch", .desc = "skip background registration (the default)" },
             },
             .examples = &.{
                 .{ .cmd = "sdt init", .note = "in an existing git repo too; git keeps working" },
@@ -799,7 +800,8 @@ fn run(init: std.process.Init) !void {
             try printUsage(w);
         }
     } else if (eq(cmd, "init")) {
-        try cmdInit(io, alloc, w, !hasFlag(rest, "--no-watch"));
+        _ = sched.prune(io, alloc);
+        try cmdInit(io, alloc, w, hasFlag(rest, "--watch") and !hasFlag(rest, "--no-watch"));
     } else if (eq(cmd, "save")) {
         try cmdSave(io, alloc, w, rest);
     } else if (eq(cmd, "describe")) {
@@ -1630,9 +1632,9 @@ fn cmdDrop(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []cons
 /// what `switch` has always done. Merge and pull did not, and silently ate
 /// uncommitted edits.
 fn autoSaveIfDirty(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, s: *Store, verb: []const u8) !void {
-    var work = openWork(io) catch return;
+    var work = try openWork(io);
     defer work.close(io);
-    const dirty = workspace.status(s, work, alloc) catch return;
+    const dirty = try workspace.status(s, work, alloc);
     const had_changes = dirty.len > 0;
     for (dirty) |e| alloc.free(e.path);
     alloc.free(dirty);
@@ -5730,6 +5732,26 @@ fn cmdGrade(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
     // `.sdt` as the delete it is, retiring itself rather than writing files back
     // into a directory somebody is in the middle of removing.
     if (hasFlag(rest, "--once")) {
+        if (rest.len == 1) if (std.c.getenv("SDT_WATCH_REPO")) |path| {
+            const repo_path = std.mem.span(path);
+            if (!std.fs.path.isAbsolute(repo_path)) return 0;
+            var work = std.Io.Dir.openDirAbsolute(io, repo_path, .{ .iterate = true }) catch {
+                sched.retireMissing(io, alloc, repo_path);
+                return 0;
+            };
+            defer work.close(io);
+            var s = Store.open(io, alloc, work) catch {
+                sched.retireMissing(io, alloc, repo_path);
+                return 0;
+            };
+            defer s.deinit();
+            if (!sched.alive(&s)) {
+                sched.retireMissing(io, alloc, repo_path);
+                return 0;
+            }
+            try sched.background(&s, work, momentSettings(&s, alloc));
+            return 0;
+        };
         std.Io.Dir.cwd().access(io, store.dir_name, .{}) catch {
             _ = sched.prune(io, alloc);
             return 0;
@@ -6629,16 +6651,19 @@ fn cmdDoctor(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
 
     const mset = moment.settings(&s, alloc);
     const count = moment.count(&s, alloc) catch 0;
+    const work_abs = try work.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(work_abs);
+    const status = sched.agentStatus(io, alloc, work_abs) catch .unsupported;
     // `moments.enabled` governs only the polling loop. Commands capture on
     // demand regardless, so reporting a bare "off" beside a moment count would
     // read as a contradiction.
     try w.print("  capture      {s} ({d} moment{s}, keyframe every {d})\n", .{
-        if (mset.enabled) "continuous" else "on demand",
+        if (mset.enabled and status == .installed) "continuous" else "on demand",
         count,
         if (count == 1) "" else "s",
         mset.keyframe_interval,
     });
-    if (mset.enabled) {
+    if (mset.enabled and status == .installed) {
         try w.print("               polling every {d}ms\n", .{mset.interval_ms});
     }
 
@@ -6656,8 +6681,6 @@ fn cmdDoctor(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
 
     // Read-set tracing, probed here rather than assumed, since the honest
     // answer differs per filesystem.
-    const work_abs = try work.realPathFileAlloc(io, ".", alloc);
-    defer alloc.free(work_abs);
     const av = tracer.detect(io, alloc, work, work_abs);
     const tracer_colour: ui.Color = if (av.mode.isExact()) .green else .yellow;
     try w.print("  read-sets    {s}{s}{s} ({s})\n", .{
@@ -6667,7 +6690,6 @@ fn cmdDoctor(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer) !void {
         try ui.hint(w, "every tracked file is assumed read, which costs extra runs but is never wrong");
     }
 
-    const status = sched.agentStatus(io, alloc, work_abs) catch .unsupported;
     try w.print("  background   {s}\n", .{switch (status) {
         .installed => "on, via launchd, with no resident process",
         .not_installed => "off (`sdt grade --on`, or run `sdt watch`)",
@@ -7351,11 +7373,7 @@ fn cmdPush(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []cons
         defer alloc.free(repository_path);
         const author = try config.author(&s, alloc);
         defer alloc.free(author);
-        const local_branch = try s.headBranch();
-        defer alloc.free(local_branch);
-        const change = try s.readChange(try s.readRef(local_branch));
-        defer object.freeChange(alloc, change);
-        const published = apricot_bridge.publish(alloc, io, url, branch, repository_path, change.message, apricot_bridge.signature(author), nowSeconds(io)) catch |e| {
+        const published = apricot_bridge.publish(alloc, io, url, branch, repository_path, &s, apricot_bridge.signature(author), nowSeconds(io)) catch |e| {
             try reportApricotFailure(w, "push to", remote_name, e);
             return;
         };
@@ -7429,8 +7447,6 @@ const pull_ref = "sdt-remote";
 fn cmdPull(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []const []const u8) !void {
     var s = (try openRepo(io, alloc, w)) orelse return;
     defer s.deinit();
-    captureBefore(io, alloc, &s);
-    try autoSaveIfDirty(io, alloc, w, &s, "pull");
 
     var pos: [2][]const u8 = undefined;
     var np: usize = 0;
@@ -7459,72 +7475,99 @@ fn cmdPull(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []cons
 
     const local = try s.headBranch();
     defer alloc.free(local);
-    const had_local = s.refExists(local);
-    const before = if (had_local) try s.readRef(local) else Oid.zero();
 
     var fetched: git.Fetched = if (isApricotRemote(url)) blk: {
         const branch = want_branch orelse local;
-        const tip = apricot_bridge.fetchInto(alloc, io, url, branch, &s, pull_ref) catch |e| {
+        const tip = apricot_bridge.fetchInto(alloc, io, url, branch, &s) catch |e| {
             try reportApricotFailure(w, "pull from", remote_name, e);
             return;
         };
         break :blk .{ .tip = tip, .branch = try alloc.dupe(u8, branch) };
-    } else git.fetchRemote(&s, url, want_branch, pull_ref) catch |e| {
+    } else git.fetchRemoteTip(&s, url, want_branch) catch |e| {
         try w.print("pull from {s} failed: {s}\n", .{ remote_name, @errorName(e) });
         try reportGitError(w);
         return;
     };
     defer fetched.deinit(alloc);
+    try applyFetchedPull(io, alloc, w, &s, local, remote_name, url, fetched);
+}
 
-    if (!had_local) {
-        try s.updateRef(local, fetched.tip);
-        try checkoutTree(io, alloc, &s, before, fetched.tip);
-        try w.print("pulled {s} from {s} ({s})\n", .{ fetched.branch, remote_name, url });
+fn applyFetchedPull(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, s: *Store, local: []const u8, remote_name: []const u8, url: []const u8, fetched: git.Fetched) !void {
+    const lock = try apricot_bridge.lockWorktree(s);
+    defer lock.close(io);
+
+    resolveOps(alloc, s);
+    const current = try s.headBranch();
+    defer alloc.free(current);
+    if (!eq(current, local)) {
+        try w.print("fetched {s}/{s}; the working branch changed from {s} to {s}, so nothing was applied\n", .{ remote_name, fetched.branch, local, current });
         return;
     }
-    if (before.eql(fetched.tip)) {
+    const start = s.readRef(local) catch |e| switch (e) {
+        Store.Error.RefNotFound => Oid.zero(),
+        else => return e,
+    };
+    if (start.eql(fetched.tip)) {
         try w.print("already up to date with {s}/{s}\n", .{ remote_name, fetched.branch });
         return;
     }
-
-    const base = merge.commonAncestor(&s, alloc, before, fetched.tip) catch null;
-    if (base) |b| {
+    const initial_base = if (start.isZero()) null else try merge.commonAncestor(s, alloc, start, fetched.tip);
+    if (initial_base) |b| {
         if (b.eql(fetched.tip)) {
             try w.print("already up to date with {s}/{s}\n", .{ remote_name, fetched.branch });
             return;
         }
     }
+    if (try merge.loadState(s, alloc)) |state| {
+        merge.freeState(alloc, state);
+        try w.writeAll("finish or abort the current merge before applying the pull\n");
+        return;
+    }
+    captureBefore(io, alloc, s);
+    try autoSaveIfDirty(io, alloc, w, s, "pull");
+    const before = s.readRef(local) catch |e| switch (e) {
+        Store.Error.RefNotFound => Oid.zero(),
+        else => return e,
+    };
+    if (before.isZero()) {
+        try s.updateRef(local, fetched.tip);
+        try checkoutTree(io, alloc, s, before, fetched.tip);
+        try w.print("pulled {s} from {s} ({s})\n", .{ fetched.branch, remote_name, url });
+        return;
+    }
+    const base = if (before.eql(start)) initial_base else try merge.commonAncestor(s, alloc, before, fetched.tip);
     const fast_forward = if (base) |b| b.eql(before) else false;
     if (fast_forward) {
         try s.updateRef(local, fetched.tip);
-        oplog.record(&s, .{ .kind = .import, .branch = local, .prev = before, .new = fetched.tip, .timestamp = nowSeconds(io) }) catch {};
-        try checkoutTree(io, alloc, &s, before, fetched.tip);
+        oplog.record(s, .{ .kind = .import, .branch = local, .prev = before, .new = fetched.tip, .timestamp = nowSeconds(io) }) catch {};
+        try checkoutTree(io, alloc, s, before, fetched.tip);
         try w.print("fast-forwarded {s} to {s}/{s}\n", .{ local, remote_name, fetched.branch });
         return;
     }
 
-    const author = try config.author(&s, alloc);
+    if (!eq(local, pull_ref)) try s.updateRef(pull_ref, fetched.tip);
+    const author = try config.author(s, alloc);
     defer alloc.free(author);
-    const before_tree = branches.headTree(&s);
-    const result = merge.merge(&s, alloc, local, pull_ref, author, nowSeconds(io)) catch |e| {
+    const before_tree = branches.headTree(s);
+    const result = merge.mergeTip(s, alloc, local, pull_ref, fetched.tip, author, nowSeconds(io)) catch |e| {
         try w.print("pull from {s} failed to merge: {s}\n", .{ remote_name, @errorName(e) });
         return;
     };
     defer merge.freeMergeResult(alloc, result);
     const after = s.readRef(local) catch before;
-    oplog.record(&s, .{ .kind = .other, .branch = local, .prev = before, .new = after, .timestamp = nowSeconds(io) }) catch {};
+    oplog.record(s, .{ .kind = .other, .branch = local, .prev = before, .new = after, .timestamp = nowSeconds(io) }) catch {};
 
     {
         var work = try openWork(io);
         defer work.close(io);
-        workspace.checkout(&s, work, before_tree, result.tree) catch {};
+        workspace.checkout(s, work, before_tree, result.tree) catch {};
     }
 
     if (result.conflicts.len == 0) {
         try w.print("merged {s}/{s} into {s}, clean\n", .{ remote_name, fetched.branch, local });
         return;
     }
-    merge.saveState(&s, pull_ref, before, result.conflicts) catch {};
+    merge.saveState(s, pull_ref, before, result.conflicts) catch {};
     try w.print("merged {s}/{s} into {s} with {d} conflict(s):\n", .{ remote_name, fetched.branch, local, result.conflicts.len });
     for (result.conflicts) |p| try w.print("  ! {s}\n", .{p});
     try w.writeAll("fix the markers, then `sdt resolve <file>` each, or `sdt resolve --abort`\n");
@@ -7603,7 +7646,7 @@ fn cmdClone(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
         defer alloc.free(cwd);
         const destination = try std.fs.path.resolve(alloc, &.{ cwd, into });
         defer alloc.free(destination);
-        const fetched = apricot_bridge.fetchDefault(alloc, io, src) catch |e| switch (e) {
+        const fetched = apricot_bridge.fetchClone(alloc, io, src) catch |e| switch (e) {
             // No carrier there, so this repo has no native history to take —
             // only the projection git can see. Falling through to a git clone
             // is right, but doing it in silence hands somebody a flattened
@@ -7616,6 +7659,14 @@ fn cmdClone(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
                 try warnSealedAbsent(w);
                 break :blk null;
             },
+            error.StaleCarrier, error.UnverifiedCarrier => blk: {
+                try w.writeAll(if (e == error.StaleCarrier)
+                    "the native carrier is stale. Cloning current Git history.\n"
+                else
+                    "could not verify the native carrier. Cloning current Git history.\n");
+                try warnSealedAbsent(w);
+                break :blk null;
+            },
             else => {
                 try reportApricotFailure(w, "native clone from", src, e);
                 return;
@@ -7623,7 +7674,7 @@ fn cmdClone(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
         };
         if (fetched) |native| {
             defer native.deinit(alloc);
-            apricot_bridge.restore(alloc, io, destination, native) catch |e| {
+            apricot_bridge.restore(alloc, io, destination, native, src) catch |e| {
                 try w.print("{s}{s}{s} native clone failed: {s}\n", .{ ui.on(.red), ui.cross, ui.off(), @errorName(e) });
                 return;
             };
@@ -9094,6 +9145,52 @@ fn enterRepo(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![:0]u8 {
 
     if (chdir(here.ptr) != 0) return error.ChdirFailed;
     return before;
+}
+
+test "applying a pull preserves in-flight edits and ignores an older result" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(io, alloc, tmp.dir);
+    defer s.deinit();
+    const previous_dir = try enterRepo(io, alloc, tmp.dir);
+    defer alloc.free(previous_dir);
+    defer _ = chdir(previous_dir.ptr);
+
+    const author = "Nico <n@x>";
+    try tmp.dir.writeFile(io, .{ .sub_path = "local.txt", .data = "base" });
+    const base = try workspace.snapshot(&s, tmp.dir, author, "base", 1);
+    try branches.create(&s, "remote");
+    try branches.switchTo(&s, tmp.dir, "remote");
+    try tmp.dir.writeFile(io, .{ .sub_path = "remote.txt", .data = "update" });
+    const remote = try workspace.snapshot(&s, tmp.dir, author, "remote update", 2);
+    try branches.switchTo(&s, tmp.dir, "main");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "local.txt", .data = "edited during fetch" });
+    var output = std.Io.Writer.Allocating.init(alloc);
+    defer output.deinit();
+    var remote_branch = "remote".*;
+    try applyFetchedPull(io, alloc, &output.writer, &s, "main", "origin", "fixture", .{ .branch = &remote_branch, .tip = remote });
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "auto-saved your work first") != null);
+    const tip = try s.readRef("main");
+    const merged = try s.readChange(tip);
+    defer object.freeChange(alloc, merged);
+    try std.testing.expectEqual(@as(usize, 2), merged.parents.len);
+    try std.testing.expect(merged.parents[1].eql(remote));
+    const kept = try tmp.dir.readFileAlloc(io, "local.txt", alloc, .unlimited);
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("edited during fetch", kept);
+    const downloaded = try tmp.dir.readFileAlloc(io, "remote.txt", alloc, .unlimited);
+    defer alloc.free(downloaded);
+    try std.testing.expectEqualStrings("update", downloaded);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "local.txt", .data = "edited again" });
+    try applyFetchedPull(io, alloc, &output.writer, &s, "main", "origin", "fixture", .{ .branch = &remote_branch, .tip = base });
+    try std.testing.expect((try s.readRef("main")).eql(tip));
+    const latest = try tmp.dir.readFileAlloc(io, "local.txt", alloc, .unlimited);
+    defer alloc.free(latest);
+    try std.testing.expectEqualStrings("edited again", latest);
 }
 
 test "a single op head is left alone and never decoded" {
