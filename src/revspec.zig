@@ -786,7 +786,7 @@ fn commitAt(f: *Fixture, alloc: std.mem.Allocator, branch: []const u8, message: 
     const change = object.Change{
         .tree = tree,
         .parents = parents,
-        .change_id = [_]u8{0} ** 16,
+        .change_id = @as([16]u8, @splat(0)),
         .timestamp = @divTrunc(base_ms, 1000),
         .tz_offset_min = 0,
         .author = "t <t@t>",
@@ -808,7 +808,7 @@ fn writeAmbiguousTwin(f: *Fixture) !Oid {
     return f.store.writeChange(.{
         .tree = tree,
         .parents = &.{},
-        .change_id = [_]u8{0} ** 16,
+        .change_id = @as([16]u8, @splat(0)),
         .timestamp = @divTrunc(base_ms, 1000),
         .tz_offset_min = 0,
         .author = "t <t@t>",

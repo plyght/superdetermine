@@ -37,7 +37,7 @@ pub fn capture(alloc: std.mem.Allocator, argv: []const []const u8, stdin_data: [
     const aa = arena.allocator();
 
     const cargv = try aa.allocSentinel(?[*:0]const u8, argv.len, null);
-    for (argv, 0..) |a, i| cargv[i] = (try aa.dupeZ(u8, a)).ptr;
+    for (argv, 0..) |a, i| cargv[i] = (try aa.dupeSentinel(u8, a, 0)).ptr;
 
     var in_pipe: [2]std.c.fd_t = undefined;
     var out_pipe: [2]std.c.fd_t = undefined;
@@ -175,8 +175,8 @@ pub fn credentialFill(url: []const u8) ?Cred {
     defer out.deinit(a);
 
     const parsed = parseCredentialOutput(out.stdout) orelse return null;
-    const user = a.dupeZ(u8, parsed.user) catch return null;
-    const pass = a.dupeZ(u8, parsed.pass) catch {
+    const user = a.dupeSentinel(u8, parsed.user, 0) catch return null;
+    const pass = a.dupeSentinel(u8, parsed.pass, 0) catch {
         a.free(user);
         return null;
     };

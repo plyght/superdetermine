@@ -276,7 +276,7 @@ pub fn inspect(store: *Store, alloc: std.mem.Allocator) !Report {
 const testing = std.testing;
 
 fn hex(comptime c: u8) [Oid.len * 2]u8 {
-    return [_]u8{c} ** (Oid.len * 2);
+    return @as([(Oid.len * 2)]u8, @splat(c));
 }
 
 fn momentLine(alloc: std.mem.Allocator, ms: i64) ![]u8 {
@@ -329,7 +329,7 @@ test "a NUL-filled hole is a torn append" {
     defer store.deinit();
 
     try writeMoments(&store, alloc, &.{1_700_000_000_000});
-    try applog.append(&store, moment.log_path, &([_]u8{0} ** 40 ++ [_]u8{'\n'}));
+    try applog.append(&store, moment.log_path, &(@as([40]u8, @splat(0)) ++ [_]u8{'\n'}));
     try writeMoments(&store, alloc, &.{1_700_000_060_000});
 
     const r = try inspect(&store, alloc);
@@ -396,8 +396,8 @@ test "a damaged run reports the span of history it covers" {
 
     const start: i64 = 1_700_000_000_000;
     try writeMoments(&store, alloc, &.{start});
-    try applog.append(&store, moment.log_path, &([_]u8{0} ** 60 ++ [_]u8{'\n'}));
-    try applog.append(&store, moment.log_path, &([_]u8{0} ** 60 ++ [_]u8{'\n'}));
+    try applog.append(&store, moment.log_path, &(@as([60]u8, @splat(0)) ++ [_]u8{'\n'}));
+    try applog.append(&store, moment.log_path, &(@as([60]u8, @splat(0)) ++ [_]u8{'\n'}));
     try writeMoments(&store, alloc, &.{ start + 540_000, start + 600_000 });
 
     const r = try inspect(&store, alloc);
@@ -478,7 +478,7 @@ test "counts agree with what the owning readers keep" {
 
     try writeMoments(&store, alloc, &.{ 1_700_000_000_000, 1_700_000_060_000 });
     try applog.append(&store, moment.log_path, "garbage\n");
-    try applog.append(&store, moment.log_path, &([_]u8{0} ** 20 ++ [_]u8{'\n'}));
+    try applog.append(&store, moment.log_path, &(@as([20]u8, @splat(0)) ++ [_]u8{'\n'}));
 
     const r = try inspect(&store, alloc);
     defer r.deinit(alloc);

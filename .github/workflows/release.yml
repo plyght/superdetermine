@@ -222,10 +222,10 @@ jobs:
       # Download Zig 0.16.0 directly from ziglang.org (setup-zig's index does not
       # list 0.16.0 and mis-routes it to the nightly path). libgit2 is built
       # statically from source by `zig build`, so no system libgit2 is needed.
-      - name: Install Zig 0.16.0
+      - name: Install Zig 0.17.1
         run: |
-          ZIG="zig-${{ matrix.zig }}-0.16.0"
-          curl -fsSL "https://ziglang.org/download/0.16.0/${ZIG}.tar.xz" -o zig.tar.xz
+          ZIG="zig-${{ matrix.zig }}-0.17.1"
+          curl -fsSL "https://ziglang.org/download/0.17.1/${ZIG}.tar.xz" -o zig.tar.xz
           tar xf zig.tar.xz
           echo "$PWD/${ZIG}" >> "$GITHUB_PATH"
 

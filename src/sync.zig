@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const object = @import("object.zig");
 const opdag = @import("opdag.zig");
@@ -1109,7 +1110,7 @@ fn commitFiles(
     const change = try st.writeChange(.{
         .tree = tree,
         .parents = parents,
-        .change_id = [_]u8{seed} ** 16,
+        .change_id = @as([16]u8, @splat(seed)),
         .timestamp = ts,
         .tz_offset_min = 0,
         .author = "Tester <t@example.com>",
@@ -1120,20 +1121,20 @@ fn commitFiles(
 }
 
 const base_files = [_]FileSpec{
-    .{ .path = "docs/intro.md", .content = "# superdetermine\n" ** 200 },
-    .{ .path = "src/main.zig", .content = "fn main() void {}\n" ** 200 },
+    .{ .path = "docs/intro.md", .content = repeat("# superdetermine\n", 200) },
+    .{ .path = "src/main.zig", .content = repeat("fn main() void {}\n", 200) },
 };
 
 const left_files = [_]FileSpec{
-    .{ .path = "docs/intro.md", .content = "# superdetermine\n" ** 200 },
-    .{ .path = "src/main.zig", .content = "fn main() void {}\n" ** 200 },
-    .{ .path = "src/left.zig", .content = "pub const left = 1;\n" ** 200 },
+    .{ .path = "docs/intro.md", .content = repeat("# superdetermine\n", 200) },
+    .{ .path = "src/main.zig", .content = repeat("fn main() void {}\n", 200) },
+    .{ .path = "src/left.zig", .content = repeat("pub const left = 1;\n", 200) },
 };
 
 const right_files = [_]FileSpec{
-    .{ .path = "docs/intro.md", .content = "# superdetermine\n" ** 200 },
-    .{ .path = "src/main.zig", .content = "fn main() void {}\n" ** 200 },
-    .{ .path = "docs/right.md", .content = "the other side\n" ** 200 },
+    .{ .path = "docs/intro.md", .content = repeat("# superdetermine\n", 200) },
+    .{ .path = "src/main.zig", .content = repeat("fn main() void {}\n", 200) },
+    .{ .path = "docs/right.md", .content = repeat("the other side\n", 200) },
 };
 
 test "the send set is exactly the closure minus what the peer already has" {
@@ -1665,7 +1666,7 @@ test "the one-writer rule holds across a whole live session" {
 }
 
 test "every message on a wire is encrypted under its own key" {
-    const base = [_]u8{0x11} ** wormhole.key_len;
+    const base = @as([wormhole.key_len]u8, @splat(0x11));
 
     var seen: [8][wormhole.key_len]u8 = undefined;
     for (&seen, 0..) |*k, i| k.* = messageKey(base, i);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const Oid = oid.Oid;
 
@@ -40,7 +41,7 @@ pub const Blob = struct {
 
     pub fn encodeInto(self: Blob, buffer: []u8) []u8 {
         const bytes = buffer[0 .. header_len + self.chunks.len * Oid.len];
-        bytes[0] = @intFromEnum(Kind.blob);
+        bytes[0] = @backingInt(Kind.blob);
         std.mem.writeInt(u64, bytes[1..][0..@sizeOf(u64)], self.total_size, .big);
         std.mem.writeInt(u32, bytes[header_len - @sizeOf(u32) ..][0..@sizeOf(u32)], @intCast(self.chunks.len), .big);
         const payload = bytes[header_len..];
@@ -82,11 +83,11 @@ pub const Tree = struct {
         for (self.entries) |e| size += e.path.len;
 
         const bytes = try alloc.alloc(u8, size);
-        bytes[0] = @intFromEnum(Kind.tree);
+        bytes[0] = @backingInt(Kind.tree);
         std.mem.writeInt(u32, bytes[1..header_len], @intCast(self.entries.len), .big);
         var remaining = bytes[header_len..];
         for (self.entries) |e| {
-            std.mem.writeInt(u32, remaining[0..@sizeOf(u32)], @intFromEnum(e.mode), .big);
+            std.mem.writeInt(u32, remaining[0..@sizeOf(u32)], @backingInt(e.mode), .big);
             @memcpy(remaining[@sizeOf(u32)..][0..Oid.len], &e.blob.bytes);
             std.mem.writeInt(u16, remaining[entry_header_len - @sizeOf(u16) ..][0..@sizeOf(u16)], @intCast(e.path.len), .big);
             @memcpy(remaining[entry_header_len..][0..e.path.len], e.path);
@@ -103,7 +104,7 @@ pub const Tree = struct {
         const entries = try alloc.alloc(TreeEntry, n);
         errdefer alloc.free(entries);
         for (entries) |*e| {
-            e.mode = @enumFromInt(try r.takeU32());
+            e.mode = @fromBackingInt(@intCast(try r.takeU32()));
             e.blob = try r.oid();
             const plen = try r.takeU16();
             e.path = try alloc.dupe(u8, try r.slice(plen));
@@ -134,7 +135,7 @@ pub const Change = struct {
     pub fn encode(self: Change, alloc: std.mem.Allocator) ![]u8 {
         var w = Writer.init(alloc);
         errdefer w.deinit();
-        try w.byte(@intFromEnum(Kind.change));
+        try w.byte(@backingInt(Kind.change));
         try w.oid(self.tree);
         try w.putU32(@intCast(self.parents.len));
         for (self.parents) |p| try w.oid(p);
@@ -240,7 +241,7 @@ const Reader = struct {
     }
     fn expectTag(self: *Reader, kind: Kind) !void {
         const b = try self.slice(1);
-        if (b[0] != @intFromEnum(kind)) return error.WrongKind;
+        if (b[0] != @backingInt(kind)) return error.WrongKind;
     }
     fn takeU16(self: *Reader) !u16 {
         return std.mem.readInt(u16, (try self.slice(2))[0..2], .big);
@@ -265,7 +266,7 @@ test "blob roundtrip" {
     const enc = try blob.encode(alloc);
     defer alloc.free(enc);
     const expected = "B\x00\x00\x00\x00\x00\x00\x00\x7b\x00\x00\x00\x02" ++
-        ("\x00" ** Oid.len) ++ ("\x01" ** Oid.len);
+        (repeat("\x00", Oid.len)) ++ (repeat("\x01", Oid.len));
     try std.testing.expectEqualSlices(u8, expected, enc);
     const dec = try Blob.decode(alloc, enc);
     defer alloc.free(dec.chunks);
@@ -284,8 +285,8 @@ test "tree roundtrip" {
     const enc = try tree.encode(alloc);
     defer alloc.free(enc);
     const expected = "T\x00\x00\x00\x02" ++
-        "\x00\x00\x81\xa4" ++ ("\x00" ** Oid.len) ++ "\x00\x05a.txt" ++
-        "\x00\x00\x81\xed" ++ ("\x01" ** Oid.len) ++ "\x00\x07bin/run";
+        "\x00\x00\x81\xa4" ++ (repeat("\x00", Oid.len)) ++ "\x00\x05a.txt" ++
+        "\x00\x00\x81\xed" ++ (repeat("\x01", Oid.len)) ++ "\x00\x07bin/run";
     try std.testing.expectEqualSlices(u8, expected, enc);
     const dec = try Tree.decode(alloc, enc);
     defer freeTree(alloc, dec);
@@ -299,7 +300,7 @@ test "change roundtrip" {
     const change = Change{
         .tree = Oid.ofBytes("t"),
         .parents = &parents,
-        .change_id = [_]u8{7} ** 16,
+        .change_id = @as([16]u8, @splat(7)),
         .timestamp = 1_700_000_000,
         .tz_offset_min = -480,
         .author = "Nico <n@example.com>",

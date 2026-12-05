@@ -374,7 +374,7 @@ const Fixture = struct {
         errdefer tmp.cleanup();
         const abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
         defer alloc.free(abs);
-        const absz = try alloc.dupeZ(u8, abs);
+        const absz = try alloc.dupeSentinel(u8, abs, 0);
         _ = setenv("XDG_CONFIG_HOME", absz.ptr, 1);
         return .{ .tmp = tmp, .absz = absz, .alloc = alloc };
     }
@@ -394,7 +394,7 @@ fn commitSealed(store: *Store, path: []const u8, sealed_text: []const u8) !void 
     const change = object.Change{
         .tree = tree,
         .parents = &.{},
-        .change_id = [_]u8{1} ** 16,
+        .change_id = @as([16]u8, @splat(1)),
         .timestamp = 1_700_000_000,
         .tz_offset_min = 0,
         .author = "Nico <n@x>",

@@ -653,13 +653,13 @@ pub fn run(
     try argv.append(aa, command);
 
     const cargv = try aa.allocSentinel(?[*:0]const u8, argv.items.len, null);
-    for (argv.items, 0..) |a, i| cargv[i] = (try aa.dupeZ(u8, a)).ptr;
+    for (argv.items, 0..) |a, i| cargv[i] = (try aa.dupeSentinel(u8, a, 0)).ptr;
 
-    const cwd_z = try aa.dupeZ(u8, cwd_path);
+    const cwd_z = try aa.dupeSentinel(u8, cwd_path, 0);
 
     const env_z = try aa.alloc([2][:0]const u8, launch.env.len);
     for (launch.env, 0..) |pair, i| {
-        env_z[i] = .{ try aa.dupeZ(u8, pair[0]), try aa.dupeZ(u8, pair[1]) };
+        env_z[i] = .{ try aa.dupeSentinel(u8, pair[0], 0), try aa.dupeSentinel(u8, pair[1], 0) };
     }
 
     const start = std.Io.Clock.now(.awake, io);
@@ -739,7 +739,7 @@ fn timedOut() RunOutcome {
 }
 
 fn errno() std.c.E {
-    return @enumFromInt(std.c._errno().*);
+    return @fromBackingInt(@intCast(std.c._errno().*));
 }
 
 fn finishWait(pid: std.c.pid_t, status: *c_int) !void {
@@ -791,7 +791,7 @@ fn reap(io: std.Io, pid: std.c.pid_t, status: *c_int, cutoff: std.Io.Timestamp) 
             if (errno() == .INTR) continue;
             return Error.SpawnFailed;
         }
-        if (@intFromEnum(info.signo) != 0) {
+        if (@backingInt(info.signo) != 0) {
             _ = std.c.kill(-pid, .KILL);
             try finishWait(pid, status);
             return true;
@@ -1114,7 +1114,7 @@ test "the deadline reaches the whole process group, leaving no orphan" {
     var gone = false;
     var waited: usize = 0;
     while (waited < 40) : (waited += 1) {
-        if (std.c.kill(child, @enumFromInt(0)) != 0) {
+        if (std.c.kill(child, @fromBackingInt(@intCast(0))) != 0) {
             gone = true;
             break;
         }

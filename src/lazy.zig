@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const object = @import("object.zig");
 const config = @import("config.zig");
@@ -526,7 +527,7 @@ pub fn referenced(st: *Store, alloc: std.mem.Allocator) !Referenced {
         if (out.blobs.contains(o.bytes)) continue;
         const raw = st.readRawLocal(o) catch continue;
         defer alloc.free(raw);
-        if (raw.len == 0 or raw[0] != @intFromEnum(object.Kind.blob)) continue;
+        if (raw.len == 0 or raw[0] != @backingInt(object.Kind.blob)) continue;
         const blob = object.Blob.decode(alloc, raw) catch continue;
         alloc.free(blob.chunks);
         try out.blobs.put(o.bytes, {});
@@ -782,7 +783,7 @@ fn commitFiles(st: *Store, branch: []const u8, files: []const FileSpec, parents:
     const change = try st.writeChange(.{
         .tree = tree,
         .parents = parents,
-        .change_id = [_]u8{seed} ** 16,
+        .change_id = @as([16]u8, @splat(seed)),
         .timestamp = 1_700_000_000 + @as(i64, seed),
         .tz_offset_min = 0,
         .author = "Tester <t@example.com>",
@@ -793,14 +794,14 @@ fn commitFiles(st: *Store, branch: []const u8, files: []const FileSpec, parents:
 }
 
 const old_files = [_]FileSpec{
-    .{ .path = "docs/intro.md", .content = "# the old docs\n" ** 300 },
-    .{ .path = "src/main.zig", .content = "fn main() void {}\n" ** 300 },
+    .{ .path = "docs/intro.md", .content = repeat("# the old docs\n", 300) },
+    .{ .path = "src/main.zig", .content = repeat("fn main() void {}\n", 300) },
 };
 
 const new_files = [_]FileSpec{
-    .{ .path = "docs/intro.md", .content = "# the new docs\n" ** 300 },
-    .{ .path = "src/main.zig", .content = "fn main() void {}\n" ** 300 },
-    .{ .path = "src/extra.zig", .content = "pub const extra = 1;\n" ** 300 },
+    .{ .path = "docs/intro.md", .content = repeat("# the new docs\n", 300) },
+    .{ .path = "src/main.zig", .content = repeat("fn main() void {}\n", 300) },
+    .{ .path = "src/extra.zig", .content = repeat("pub const extra = 1;\n", 300) },
 };
 
 fn seedSource(st: *Store) !struct { old: Oid, new: Oid } {
@@ -1063,13 +1064,13 @@ test "gc in a thin store drops only chunks a source holds and keeps every manife
     try ensureTree(&dst, change.tree);
     try testing.expect(holdsAll(&dst, old_chunks));
 
-    const local_only = try dst.writeFileContent("only ever written here\n" ** 200);
+    const local_only = try dst.writeFileContent(repeat("only ever written here\n", 200));
     const entries = [_]object.TreeEntry{.{ .mode = .regular, .path = "mine.txt", .blob = local_only }};
     const tree = try dst.writeTree(.{ .entries = &entries });
     const mine = try dst.writeChange(.{
         .tree = tree,
         .parents = &.{seeded.new},
-        .change_id = [_]u8{7} ** 16,
+        .change_id = @as([16]u8, @splat(7)),
         .timestamp = 1_700_000_100,
         .tz_offset_min = 0,
         .author = "t",

@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const builtin = @import("builtin");
 const oid = @import("oid.zig");
 const object = @import("object.zig");
@@ -1150,7 +1151,7 @@ test "local object copy keeps packed bytes and honors disabled compression" {
     var to = try Store.init(io, alloc, dst_dir.dir);
     defer to.deinit();
 
-    const data = "clone fixture\n" ** 512;
+    const data = repeat("clone fixture\n", 512);
     const packed_oid = try from.writeRaw(data);
     const encoded = try from.readStoredObject(packed_oid);
     defer alloc.free(encoded);

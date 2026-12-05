@@ -100,10 +100,10 @@ pub fn work(io: std.Io, src_dir_path: []const u8, dst_dir_path: []const u8) !voi
     if (builtin.os.tag == .macos) {
         var src_buf: [std.fs.max_path_bytes]u8 = undefined;
         var dst_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const src_z = try std.fmt.bufPrintZ(&src_buf, "{s}", .{src_dir_path});
-        const dst_z = try std.fmt.bufPrintZ(&dst_buf, "{s}", .{dst_dir_path});
+        const src_z = try std.mem.printSentinel(&src_buf, "{s}", .{src_dir_path}, 0);
+        const dst_z = try std.mem.printSentinel(&dst_buf, "{s}", .{dst_dir_path}, 0);
         if (clonefile(src_z.ptr, dst_z.ptr, 0) != 0) {
-            const err: std.c.E = @enumFromInt(std.c._errno().*);
+            const err: std.c.E = @fromBackingInt(@intCast(std.c._errno().*));
             switch (err) {
                 // clonefile only works inside one filesystem, and only on one
                 // that supports it. A scratch dir under /tmp and a repo on the
@@ -178,8 +178,8 @@ fn workTree(io: std.Io, src_dir_path: []const u8, dst_dir_path: []const u8) !voi
 fn tryReflink(io: std.Io, src_dir_path: []const u8, dst_dir_path: []const u8, entry: std.Io.Dir.Walker.Entry) !bool {
     var src_buf: [std.fs.max_path_bytes]u8 = undefined;
     var dst_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const src_z = try std.fmt.bufPrintZ(&src_buf, "{s}/{s}", .{ src_dir_path, entry.path });
-    const dst_z = try std.fmt.bufPrintZ(&dst_buf, "{s}/{s}", .{ dst_dir_path, entry.path });
+    const src_z = try std.mem.printSentinel(&src_buf, "{s}/{s}", .{ src_dir_path, entry.path }, 0);
+    const dst_z = try std.mem.printSentinel(&dst_buf, "{s}/{s}", .{ dst_dir_path, entry.path }, 0);
 
     const st = entry.dir.statFile(io, entry.basename, .{}) catch return false;
     const mode: c_uint = @intCast(st.permissions.toMode() & 0o777);

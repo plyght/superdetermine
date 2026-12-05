@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const apricot = @import("apricot");
 const config = @import("config.zig");
 const proc = @import("proc.zig");
@@ -735,7 +736,7 @@ test "carrier object selection reports held ids and imports packed bytes" {
     defer workspace.freeTreeEntries(alloc, entries);
     try std.testing.expectEqual(@as(usize, 0), entries.len);
 
-    const data = "compressible object\n" ** 512;
+    const data = repeat("compressible object\n", 512);
     const id = try src.writeRaw(data);
     try src_dir.dir.writeFile(io, .{ .sub_path = "tracked.txt", .data = data });
     const parent = try workspace.snapshot(&src, src_dir.dir, "Author <a@b>", "fixture", 1);
@@ -984,7 +985,7 @@ test "a sealed entry rides the carrier and never the projection" {
     defer tmp.cleanup();
     const abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(abs);
-    const absz = try alloc.dupeZ(u8, abs);
+    const absz = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(absz);
     _ = setenv("XDG_CONFIG_HOME", absz.ptr, 1);
     defer _ = unsetenv("XDG_CONFIG_HOME");

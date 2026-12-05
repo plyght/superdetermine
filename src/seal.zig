@@ -335,7 +335,7 @@ pub const Identity = struct {
         _ = MlKem.PublicKey.fromBytes(&kem_pub) catch return Error.BadSecretKey;
         return .{
             .x_sec = x_sec,
-            .x_pub = X25519.recoverPublicKey(x_sec) catch return Error.BadSecretKey,
+            .x_pub = X25519.recoverPublicKey(x_sec),
             .kem_sec = kem_sec,
             .kem_pub = kem_pub,
         };
@@ -388,7 +388,7 @@ pub fn wrapKey(alloc: std.mem.Allocator, io: std.Io, k: RepoKey, to: PublicId) !
 
     const ct_off = X25519.public_length + MlKem.ciphertext_length;
     var tag: [WrapAead.tag_length]u8 = undefined;
-    const nonce = [_]u8{0} ** WrapAead.nonce_length;
+    const nonce = @as([WrapAead.nonce_length]u8, @splat(0));
     WrapAead.encrypt(raw[ct_off..][0..key_len], &tag, &k, wrap_domain, nonce, wk);
     @memcpy(raw[ct_off + key_len ..], &tag);
 
@@ -417,7 +417,7 @@ pub fn unwrapKey(alloc: std.mem.Allocator, blob: []const u8, id: Identity) !Repo
     const ct_off = X25519.public_length + MlKem.ciphertext_length;
     const tag: [WrapAead.tag_length]u8 = raw[ct_off + key_len ..].*;
     var k: RepoKey = undefined;
-    const nonce = [_]u8{0} ** WrapAead.nonce_length;
+    const nonce = @as([WrapAead.nonce_length]u8, @splat(0));
     WrapAead.decrypt(&k, raw[ct_off..][0..key_len], tag, wrap_domain, nonce, wk) catch
         return Error.BadWrap;
     return k;
@@ -659,7 +659,7 @@ const testing = std.testing;
 
 test "seal then open a value roundtrips" {
     const alloc = testing.allocator;
-    const k: RepoKey = [_]u8{7} ** key_len;
+    const k: RepoKey = @as([key_len]u8, @splat(7));
 
     const token = try sealValue(alloc, k, ".env", "DATABASE_URL", "postgres://localhost/x");
     defer alloc.free(token);
@@ -672,7 +672,7 @@ test "seal then open a value roundtrips" {
 
 test "sealing is deterministic for an unchanged value" {
     const alloc = testing.allocator;
-    const k: RepoKey = [_]u8{9} ** key_len;
+    const k: RepoKey = @as([key_len]u8, @splat(9));
 
     const a = try sealValue(alloc, k, ".env", "TOKEN", "abc123");
     defer alloc.free(a);
@@ -687,7 +687,7 @@ test "sealing is deterministic for an unchanged value" {
 
 test "the same value under two names produces unrelated ciphertext" {
     const alloc = testing.allocator;
-    const k: RepoKey = [_]u8{3} ** key_len;
+    const k: RepoKey = @as([key_len]u8, @splat(3));
 
     const a = try sealValue(alloc, k, ".env", "STAGING_DB", "same");
     defer alloc.free(a);
@@ -698,20 +698,20 @@ test "the same value under two names produces unrelated ciphertext" {
 
 test "moving a token to another name fails authentication" {
     const alloc = testing.allocator;
-    const k: RepoKey = [_]u8{5} ** key_len;
+    const k: RepoKey = @as([key_len]u8, @splat(5));
 
     const token = try sealValue(alloc, k, ".env", "STAGING_DB", "staging-secret");
     defer alloc.free(token);
     try testing.expectError(Error.BadToken, openValue(alloc, k, ".env", "PROD_DB", token));
     try testing.expectError(Error.BadToken, openValue(alloc, k, ".env.local", "STAGING_DB", token));
 
-    const other: RepoKey = [_]u8{6} ** key_len;
+    const other: RepoKey = @as([key_len]u8, @splat(6));
     try testing.expectError(Error.BadToken, openValue(alloc, other, ".env", "STAGING_DB", token));
 }
 
 test "text roundtrip preserves comments, blanks and layout" {
     const alloc = testing.allocator;
-    const k: RepoKey = [_]u8{1} ** key_len;
+    const k: RepoKey = @as([key_len]u8, @splat(1));
     const src =
         \\# a comment
         \\
@@ -737,7 +737,7 @@ test "text roundtrip preserves comments, blanks and layout" {
 
 test "sealing an already sealed file is a no-op" {
     const alloc = testing.allocator;
-    const k: RepoKey = [_]u8{2} ** key_len;
+    const k: RepoKey = @as([key_len]u8, @splat(2));
 
     const once = try sealText(alloc, k, ".env", "A=1\nB=2\n");
     defer alloc.free(once);

@@ -25,7 +25,7 @@
     .fingerprint = 0x57f6563c5698cce, // Changing this has security and trust implications.
     // Tracks the earliest Zig version that the package considers to be a
     // supported use case.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     // This field is optional.
     // Each dependency must either provide a `url` and `hash`, or a `path`.
     // `zig build --fetch` can be used to fetch all dependencies of a package, recursively.
@@ -33,15 +33,16 @@
     // internet connectivity.
     .dependencies = .{
         .libgit2 = .{
-            .url = "git+https://github.com/allyourcodebase/libgit2#ee14d04543ce7a1c152e071e29cdafb8fc4125f1",
-            .hash = "libgit2-1.9.0-uizqTX3cAAB_rhZNbFWFd0M4vTjD-NBtssjdi6Vt_00R",
+            .url = "git+https://github.com/allyourcodebase/libgit2#5dde0198ab06957bc3367a1c7158a2007a0efbae",
+            .hash = "libgit2-1.0.0+1.9.0-uizqTdn9AADHbRkXInOZeG8urdf69XCpUgvdKVt_e3Vf",
         },
         // Fetched, not a `../apricot` path: a sibling checkout exists on one
         // machine and nowhere else, so every CI runner and every clone failed
         // to build until this named a URL.
         .apricot = .{
-            .url = "git+https://github.com/plyght/apricot#5b0f08923c6129ccd1c4808e2916bb2dc126c27b",
-            .hash = "apricot-0.1.0-dev-koMqVNR8CgC3Cvn1SgWbQ-EgiJ-4pfvN-CtMHsg7bX95",
+            .url = "git+https://github.com/plyght/apricot#d8d75abd8800e38fd2c48fc81cb96130b9a49c17",
+            .hash = "apricot-0.1.0-dev-koMqVOeDCgD18IwrVsyg_SZ2ABLKXpl4QQGc5-KigUQJ",
+            .lazy = true,
         },
     },
     .paths = .{

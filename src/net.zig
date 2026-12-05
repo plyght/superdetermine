@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const object = @import("object.zig");
 const store = @import("store.zig");
@@ -644,9 +645,9 @@ const Fixture = struct {
 fn buildSource(st: *Store) !Fixture {
     const alloc = st.alloc;
 
-    const src_a = "fn main() void {}\n" ** 64;
-    const src_b = "pub const x = 42;\n" ** 64;
-    const docs_a = "# superdetermine docs\n" ** 64;
+    const src_a = repeat("fn main() void {}\n", 64);
+    const src_b = repeat("pub const x = 42;\n", 64);
+    const docs_a = repeat("# superdetermine docs\n", 64);
 
     const src_a_blob = try st.writeFileContent(src_a);
     const src_b_blob = try st.writeFileContent(src_b);
@@ -663,7 +664,7 @@ fn buildSource(st: *Store) !Fixture {
     const change = object.Change{
         .tree = tree_oid,
         .parents = &[_]Oid{},
-        .change_id = [_]u8{1} ** 16,
+        .change_id = @as([16]u8, @splat(1)),
         .timestamp = 1_700_000_000,
         .tz_offset_min = 0,
         .author = "Tester <t@example.com>",

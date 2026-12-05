@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 
 const net = std.Io.net;
 const Group = std.crypto.ecc.Ristretto255;
@@ -345,7 +346,7 @@ pub const Session = struct {
 };
 
 fn recordNonce(index: u64) [Aead.nonce_length]u8 {
-    var nonce = [_]u8{0} ** Aead.nonce_length;
+    var nonce = @as([Aead.nonce_length]u8, @splat(0));
     std.mem.writeInt(u64, nonce[0..8], index, .little);
     return nonce;
 }
@@ -1132,7 +1133,7 @@ test "end to end transfer through a live rendezvous" {
 
     const port: u16 = 47931;
     const code = "13-hexagon-hickory";
-    const payload = "a small pack of superdetermine objects" ** 512;
+    const payload = repeat("a small pack of superdetermine objects", 512);
 
     const server_alloc = std.heap.page_allocator;
     const server = try std.Thread.spawn(.{}, rendezvousThread, .{ io, server_alloc, port });

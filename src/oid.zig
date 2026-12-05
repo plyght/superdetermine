@@ -10,7 +10,7 @@ pub const Oid = struct {
     bytes: [len]u8,
 
     pub fn zero() Oid {
-        return .{ .bytes = [_]u8{0} ** len };
+        return .{ .bytes = @as([len]u8, @splat(0)) };
     }
 
     pub fn isZero(self: Oid) bool {

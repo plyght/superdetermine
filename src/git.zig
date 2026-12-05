@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const object = @import("object.zig");
 const proc = @import("proc.zig");
@@ -13,9 +14,7 @@ const contract = apricot.adapter;
 const Store = @import("store.zig").Store;
 const Oid = oid.Oid;
 
-const c = @cImport({
-    @cInclude("git2.h");
-});
+const c = @import("git2");
 
 pub const Error = error{ GitError, NotFastForward };
 
@@ -89,7 +88,7 @@ pub const AtRisk = struct {
     branch_len: usize = 0,
     ids: [8][40]u8 = undefined,
     subject_bufs: [8][80]u8 = undefined,
-    subject_lens: [8]usize = [_]usize{0} ** 8,
+    subject_lens: [8]usize = @as([8]usize, @splat(0)),
     shown: usize = 0,
     total: usize = 0,
 
@@ -803,7 +802,7 @@ pub fn importRefChange(store: *Store, git_repo_path: []const u8, git_ref: ?[]con
     ensureInit();
     const alloc = store.alloc;
 
-    const path_z = try alloc.dupeZ(u8, git_repo_path);
+    const path_z = try alloc.dupeSentinel(u8, git_repo_path, 0);
     defer alloc.free(path_z);
 
     var repo: ?*c.git_repository = null;
@@ -812,12 +811,12 @@ pub fn importRefChange(store: *Store, git_repo_path: []const u8, git_ref: ?[]con
 
     var head_oid: c.git_oid = undefined;
     if (git_ref) |r| {
-        const spec_z = try alloc.dupeZ(u8, r);
+        const spec_z = try alloc.dupeSentinel(u8, r, 0);
         defer alloc.free(spec_z);
         var obj: ?*c.git_object = null;
         if (c.git_revparse_single(&obj, repo, spec_z.ptr) != 0) {
             var ref_buf: [512]u8 = undefined;
-            const ref_name = try std.fmt.bufPrintZ(&ref_buf, "refs/heads/{s}", .{r});
+            const ref_name = try std.mem.printSentinel(&ref_buf, "refs/heads/{s}", .{r}, 0);
             try check(c.git_revparse_single(&obj, repo, ref_name.ptr));
         }
         defer c.git_object_free(obj);
@@ -916,7 +915,7 @@ fn pushImportTips(walk: ?*c.git_revwalk, repo: ?*c.git_repository) void {
             var i: usize = 0;
             while (i < tagnames.count) : (i += 1) {
                 var rbuf: [512]u8 = undefined;
-                const rn = std.fmt.bufPrintZ(&rbuf, "refs/tags/{s}", .{std.mem.span(tagnames.strings[i])}) catch continue;
+                const rn = std.mem.printSentinel(&rbuf, "refs/tags/{s}", .{std.mem.span(tagnames.strings[i])}, 0) catch continue;
                 var ref: ?*c.git_reference = null;
                 if (c.git_reference_lookup(&ref, repo, rn.ptr) != 0) continue;
                 defer c.git_reference_free(ref);
@@ -940,7 +939,7 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
     ensureInit();
     const alloc = store.alloc;
 
-    const path_z = try alloc.dupeZ(u8, git_repo_path);
+    const path_z = try alloc.dupeSentinel(u8, git_repo_path, 0);
     defer alloc.free(path_z);
 
     var repo: ?*c.git_repository = null;
@@ -1030,7 +1029,7 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
             while (i < tagnames.count) : (i += 1) {
                 const tname = std.mem.span(tagnames.strings[i]);
                 var rbuf: [512]u8 = undefined;
-                const rn = std.fmt.bufPrintZ(&rbuf, "refs/tags/{s}", .{tname}) catch continue;
+                const rn = std.mem.printSentinel(&rbuf, "refs/tags/{s}", .{tname}, 0) catch continue;
                 var ref: ?*c.git_reference = null;
                 if (c.git_reference_lookup(&ref, repo, rn.ptr) != 0) continue;
                 defer c.git_reference_free(ref);
@@ -1214,7 +1213,7 @@ fn buildGitTree(
             var pointer: ?[]u8 = null;
             defer if (pointer) |p| alloc.free(p);
             var kind: BlobCache.Kind = .plain;
-            var lfs_oid_hex: [64]u8 = [_]u8{0} ** 64;
+            var lfs_oid_hex: [64]u8 = @as([64]u8, @splat(0));
             var lfs_size: u64 = 0;
             if (sess) |s| {
                 if (lfs.parsePointer(content)) |existing| {
@@ -1309,14 +1308,14 @@ fn exportChange(store: *Store, repo: ?*c.git_repository, map: *Gitmap, gr: Oid, 
     defer c.git_tree_free(git_tree);
 
     const parsed = splitAuthor(change.author);
-    const name_z = try alloc.dupeZ(u8, parsed.name);
+    const name_z = try alloc.dupeSentinel(u8, parsed.name, 0);
     defer alloc.free(name_z);
-    const email_z = try alloc.dupeZ(u8, parsed.email);
+    const email_z = try alloc.dupeSentinel(u8, parsed.email, 0);
     defer alloc.free(email_z);
     var sig: ?*c.git_signature = null;
     try check(c.git_signature_new(&sig, name_z.ptr, email_z.ptr, @intCast(change.timestamp), @intCast(change.tz_offset_min)));
     defer c.git_signature_free(sig);
-    const msg_z = try alloc.dupeZ(u8, change.message);
+    const msg_z = try alloc.dupeSentinel(u8, change.message, 0);
     defer alloc.free(msg_z);
 
     var parent_commits: std.ArrayList(?*const c.git_commit) = .empty;
@@ -1392,7 +1391,7 @@ fn resolveTargetBranch(
     if (git_branch) |gb| return alloc.dupe(u8, gb);
 
     var same_buf: [512]u8 = undefined;
-    if (std.fmt.bufPrintZ(&same_buf, "refs/heads/{s}", .{branch})) |same_ref| {
+    if (std.mem.printSentinel(&same_buf, "refs/heads/{s}", .{branch}, 0)) |same_ref| {
         var same_oid: c.git_oid = undefined;
         if (c.git_reference_name_to_id(&same_oid, repo, same_ref.ptr) == 0) {
             return alloc.dupe(u8, branch);
@@ -1475,7 +1474,7 @@ fn exportHeadModeTarget(store: *Store, dest_git_repo_path: []const u8, git_branc
     defer alloc.free(branch);
     const tip_gr = try store.readRef(branch);
 
-    const path_z = try alloc.dupeZ(u8, dest_git_repo_path);
+    const path_z = try alloc.dupeSentinel(u8, dest_git_repo_path, 0);
     defer alloc.free(path_z);
 
     var repo: ?*c.git_repository = null;
@@ -1488,7 +1487,7 @@ fn exportHeadModeTarget(store: *Store, dest_git_repo_path: []const u8, git_branc
     errdefer alloc.free(target);
 
     var ref_buf: [512]u8 = undefined;
-    const ref_name = try std.fmt.bufPrintZ(&ref_buf, "refs/heads/{s}", .{target});
+    const ref_name = try std.mem.printSentinel(&ref_buf, "refs/heads/{s}", .{target}, 0);
 
     var graft_oid: c.git_oid = undefined;
     const have_graft = c.git_reference_name_to_id(&graft_oid, repo, ref_name.ptr) == 0;
@@ -1532,7 +1531,7 @@ pub fn exportAllForced(store: *Store, dest_git_repo_path: []const u8, force: boo
     exported_blobs = 0;
     const alloc = store.alloc;
 
-    const path_z = try alloc.dupeZ(u8, dest_git_repo_path);
+    const path_z = try alloc.dupeSentinel(u8, dest_git_repo_path, 0);
     defer alloc.free(path_z);
 
     var repo: ?*c.git_repository = null;
@@ -1562,7 +1561,7 @@ pub fn exportAllForced(store: *Store, dest_git_repo_path: []const u8, force: boo
             const tip_gr = store.readRef(bname) catch continue;
 
             var ref_buf: [512]u8 = undefined;
-            const ref_name = try std.fmt.bufPrintZ(&ref_buf, "refs/heads/{s}", .{bname});
+            const ref_name = try std.mem.printSentinel(&ref_buf, "refs/heads/{s}", .{bname}, 0);
             var graft_oid: c.git_oid = undefined;
             const have_graft = c.git_reference_name_to_id(&graft_oid, repo, ref_name.ptr) == 0;
 
@@ -1577,7 +1576,7 @@ pub fn exportAllForced(store: *Store, dest_git_repo_path: []const u8, force: boo
     // Point HEAD at the gr HEAD branch if it was exported.
     {
         var ref_buf: [512]u8 = undefined;
-        const ref_name = try std.fmt.bufPrintZ(&ref_buf, "refs/heads/{s}", .{head_branch});
+        const ref_name = try std.mem.printSentinel(&ref_buf, "refs/heads/{s}", .{head_branch}, 0);
         var tmp_oid: c.git_oid = undefined;
         if (c.git_reference_name_to_id(&tmp_oid, repo, ref_name.ptr) == 0) {
             _ = c.git_repository_set_head(repo, ref_name.ptr);
@@ -1603,7 +1602,7 @@ pub fn exportAllForced(store: *Store, dest_git_repo_path: []const u8, force: boo
             if (c.git_object_lookup(&target_obj, repo, &gcopy, c.GIT_OBJECT_COMMIT) != 0) continue;
             defer c.git_object_free(target_obj);
             var tref_buf: [512]u8 = undefined;
-            const tref = try std.fmt.bufPrintZ(&tref_buf, "refs/tags/{s}", .{entry.name});
+            const tref = try std.mem.printSentinel(&tref_buf, "refs/tags/{s}", .{entry.name}, 0);
             var tag_ref: ?*c.git_reference = null;
             if (c.git_reference_create(&tag_ref, repo, tref.ptr, &gcopy, 1, null) == 0) {
                 c.git_reference_free(tag_ref);
@@ -1631,7 +1630,7 @@ fn exportTipOnto(store: *Store, dest_git_repo_path: []const u8, git_branch: ?[]c
     const tree = try store.readTree(change.tree);
     defer object.freeTree(alloc, tree);
 
-    const path_z = try alloc.dupeZ(u8, dest_git_repo_path);
+    const path_z = try alloc.dupeSentinel(u8, dest_git_repo_path, 0);
     defer alloc.free(path_z);
 
     var repo: ?*c.git_repository = null;
@@ -1647,20 +1646,20 @@ fn exportTipOnto(store: *Store, dest_git_repo_path: []const u8, git_branch: ?[]c
     defer c.git_tree_free(git_tree);
 
     const parsed = splitAuthor(change.author);
-    const name_z = try alloc.dupeZ(u8, parsed.name);
+    const name_z = try alloc.dupeSentinel(u8, parsed.name, 0);
     defer alloc.free(name_z);
-    const email_z = try alloc.dupeZ(u8, parsed.email);
+    const email_z = try alloc.dupeSentinel(u8, parsed.email, 0);
     defer alloc.free(email_z);
 
     var sig: ?*c.git_signature = null;
     try check(c.git_signature_new(&sig, name_z.ptr, email_z.ptr, @intCast(change.timestamp), @intCast(change.tz_offset_min)));
     defer c.git_signature_free(sig);
 
-    const msg_z = try alloc.dupeZ(u8, change.message);
+    const msg_z = try alloc.dupeSentinel(u8, change.message, 0);
     defer alloc.free(msg_z);
 
     var ref_buf: [512]u8 = undefined;
-    const ref_name = try std.fmt.bufPrintZ(&ref_buf, "refs/heads/{s}", .{target});
+    const ref_name = try std.mem.printSentinel(&ref_buf, "refs/heads/{s}", .{target}, 0);
 
     var parent_commit: ?*c.git_commit = null;
     defer if (parent_commit) |pc| c.git_commit_free(pc);
@@ -1701,9 +1700,9 @@ pub fn cloneGitOnly(
 ) !void {
     ensureInit();
 
-    const url_z = try alloc.dupeZ(u8, url_or_path);
+    const url_z = try alloc.dupeSentinel(u8, url_or_path, 0);
     defer alloc.free(url_z);
-    const into_z = try alloc.dupeZ(u8, into_dir);
+    const into_z = try alloc.dupeSentinel(u8, into_dir, 0);
     defer alloc.free(into_z);
 
     resetCredCache();
@@ -1797,7 +1796,7 @@ fn uploadLfsForBranch(
     const alloc = store.alloc;
 
     var ref_buf: [512]u8 = undefined;
-    const ref_name = std.fmt.bufPrintZ(&ref_buf, "refs/heads/{s}", .{branch}) catch return 0;
+    const ref_name = std.mem.printSentinel(&ref_buf, "refs/heads/{s}", .{branch}, 0) catch return 0;
     var tip: c.git_oid = undefined;
     if (c.git_reference_name_to_id(&tip, repo, ref_name.ptr) != 0) return 0;
     var commit: ?*c.git_commit = null;
@@ -1855,7 +1854,7 @@ pub fn pushRemote(store: *Store, remote_url: []const u8, branch_opt: ?[]const u8
     try check(c.git_repository_open(&repo, mirror_abs.ptr));
     defer c.git_repository_free(repo);
 
-    const url_z = try alloc.dupeZ(u8, remote_url);
+    const url_z = try alloc.dupeSentinel(u8, remote_url, 0);
     defer alloc.free(url_z);
     var remote: ?*c.git_remote = null;
     try check(c.git_remote_create_anonymous(&remote, repo, url_z.ptr));
@@ -1917,13 +1916,13 @@ pub fn pushColocated(store: *Store, work_dir_path: []const u8, remote_url: []con
     ensureInit();
     const alloc = store.alloc;
 
-    const path_z = try alloc.dupeZ(u8, work_dir_path);
+    const path_z = try alloc.dupeSentinel(u8, work_dir_path, 0);
     defer alloc.free(path_z);
     var repo: ?*c.git_repository = null;
     try check(c.git_repository_open(&repo, path_z.ptr));
     defer c.git_repository_free(repo);
 
-    const url_z = try alloc.dupeZ(u8, remote_url);
+    const url_z = try alloc.dupeSentinel(u8, remote_url, 0);
     defer alloc.free(url_z);
     var remote: ?*c.git_remote = null;
     try check(c.git_remote_create_anonymous(&remote, repo, url_z.ptr));
@@ -2017,13 +2016,13 @@ pub fn fetchRemoteTip(
     try check(c.git_repository_open(&repo, mirror_abs.ptr));
     defer c.git_repository_free(repo);
 
-    const url_z = try alloc.dupeZ(u8, remote_url);
+    const url_z = try alloc.dupeSentinel(u8, remote_url, 0);
     defer alloc.free(url_z);
     var remote: ?*c.git_remote = null;
     try check(c.git_remote_create_anonymous(&remote, repo, url_z.ptr));
     defer c.git_remote_free(remote);
 
-    const rs = try alloc.dupeZ(u8, "+refs/heads/*:refs/heads/*");
+    const rs = try alloc.dupeSentinel(u8, "+refs/heads/*:refs/heads/*", 0);
     defer alloc.free(rs);
     var rs_arr = [_][*c]u8{rs.ptr};
     var strarr = c.git_strarray{ .strings = &rs_arr, .count = 1 };
@@ -2155,7 +2154,7 @@ pub fn colocatedState(store: *Store, work_dir_path: []const u8, git_branch: ?[]c
     at_risk = .{};
     const alloc = store.alloc;
 
-    const path_z = alloc.dupeZ(u8, work_dir_path) catch return .foreign;
+    const path_z = alloc.dupeSentinel(u8, work_dir_path, 0) catch return .foreign;
     defer alloc.free(path_z);
 
     var repo: ?*c.git_repository = null;
@@ -2175,7 +2174,7 @@ pub fn colocatedState(store: *Store, work_dir_path: []const u8, git_branch: ?[]c
     at_risk.branch_len = bn;
 
     var ref_buf: [512]u8 = undefined;
-    const ref_name = std.fmt.bufPrintZ(&ref_buf, "refs/heads/{s}", .{target}) catch return .foreign;
+    const ref_name = std.mem.printSentinel(&ref_buf, "refs/heads/{s}", .{target}, 0) catch return .foreign;
 
     var tip: c.git_oid = undefined;
     // Nothing there yet: an ordinary export creates it.
@@ -2282,9 +2281,9 @@ pub fn lookupGitRef(store: *Store, work_dir_path: []const u8, spec: []const u8) 
     ensureInit();
     const alloc = store.alloc;
 
-    const path_z = alloc.dupeZ(u8, work_dir_path) catch return .missing;
+    const path_z = alloc.dupeSentinel(u8, work_dir_path, 0) catch return .missing;
     defer alloc.free(path_z);
-    const spec_z = alloc.dupeZ(u8, spec) catch return .missing;
+    const spec_z = alloc.dupeSentinel(u8, spec, 0) catch return .missing;
     defer alloc.free(spec_z);
 
     var repo: ?*c.git_repository = null;
@@ -2311,7 +2310,7 @@ pub fn lookupGitRef(store: *Store, work_dir_path: []const u8, spec: []const u8) 
 pub fn branchTipHex(store: *Store, work_dir_path: []const u8, branch: []const u8) ?[40]u8 {
     ensureInit();
     const alloc = store.alloc;
-    const path_z = alloc.dupeZ(u8, work_dir_path) catch return null;
+    const path_z = alloc.dupeSentinel(u8, work_dir_path, 0) catch return null;
     defer alloc.free(path_z);
 
     var repo: ?*c.git_repository = null;
@@ -2319,7 +2318,7 @@ pub fn branchTipHex(store: *Store, work_dir_path: []const u8, branch: []const u8
     defer c.git_repository_free(repo);
 
     var ref_buf: [512]u8 = undefined;
-    const ref_name = std.fmt.bufPrintZ(&ref_buf, "refs/heads/{s}", .{branch}) catch return null;
+    const ref_name = std.mem.printSentinel(&ref_buf, "refs/heads/{s}", .{branch}, 0) catch return null;
     var tip: c.git_oid = undefined;
     if (c.git_reference_name_to_id(&tip, repo, ref_name.ptr) != 0) return null;
     return gitOidHex(&tip);
@@ -2328,7 +2327,7 @@ pub fn branchTipHex(store: *Store, work_dir_path: []const u8, branch: []const u8
 fn resetIndexToHead(store: *Store, work_dir_path: []const u8) !void {
     ensureInit();
     const alloc = store.alloc;
-    const path_z = try alloc.dupeZ(u8, work_dir_path);
+    const path_z = try alloc.dupeSentinel(u8, work_dir_path, 0);
     defer alloc.free(path_z);
 
     var repo: ?*c.git_repository = null;
@@ -2368,7 +2367,7 @@ fn headBranchName(repo: ?*c.git_repository, buf: []u8) ?[]const u8 {
 
 pub fn colocatedHead(store: *Store, work_dir_path: []const u8, buf: []u8) ?[]const u8 {
     ensureInit();
-    const path_z = store.alloc.dupeZ(u8, work_dir_path) catch return null;
+    const path_z = store.alloc.dupeSentinel(u8, work_dir_path, 0) catch return null;
     defer store.alloc.free(path_z);
     var repo: ?*c.git_repository = null;
     if (c.git_repository_open(&repo, path_z.ptr) != 0) return null;
@@ -2463,7 +2462,7 @@ pub const FacadeAdapter = struct {
 
     fn openRepo(self: *FacadeAdapter) !?*c.git_repository {
         ensureInit();
-        const path_z = try self.store.alloc.dupeZ(u8, self.path);
+        const path_z = try self.store.alloc.dupeSentinel(u8, self.path, 0);
         defer self.store.alloc.free(path_z);
         var repo: ?*c.git_repository = null;
         try check(c.git_repository_open(&repo, path_z.ptr));
@@ -2715,9 +2714,9 @@ test "gitmap keeps legacy aliases and their canonical git id on disk" {
     var store = try Store.init(io, alloc, tmp.dir);
     defer store.deinit();
 
-    const first_hex = "01" ** 20;
-    const second_hex = "02" ** 20;
-    const change_hex = "04" ** 32;
+    const first_hex = repeat("01", 20);
+    const second_hex = repeat("02", 20);
+    const change_hex = repeat("04", 32);
     const first = parseGitOid(first_hex).?;
     const second = parseGitOid(second_hex).?;
     const change = try Oid.fromHex(change_hex);
@@ -2853,7 +2852,7 @@ test "exportHead reproduces files, author and message in a git repo" {
     const change = object.Change{
         .tree = tree_oid,
         .parents = &[_]Oid{},
-        .change_id = [_]u8{3} ** 16,
+        .change_id = @as([16]u8, @splat(3)),
         .timestamp = 1_700_000_000,
         .tz_offset_min = -480,
         .author = "Jamil <jamil@example.com>",
@@ -2941,7 +2940,7 @@ test "exportHead leaves a sealed entry out of the git tree entirely" {
     const change = object.Change{
         .tree = tree_oid,
         .parents = &[_]Oid{},
-        .change_id = [_]u8{4} ** 16,
+        .change_id = @as([16]u8, @splat(4)),
         .timestamp = 1_700_000_000,
         .tz_offset_min = 0,
         .author = "Nico <nico@example.com>",
@@ -2994,7 +2993,7 @@ fn buildStoreWithChange(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) !
     const change = object.Change{
         .tree = tree_oid,
         .parents = &[_]Oid{},
-        .change_id = [_]u8{7} ** 16,
+        .change_id = @as([16]u8, @splat(7)),
         .timestamp = 1_700_000_000,
         .tz_offset_min = 0,
         .author = "Remote <remote@example.com>",
@@ -3019,7 +3018,7 @@ test "pushRemote/pullRemote over file:// to a bare repo" {
     try tmp.dir.createDirPath(io, "bare");
     const bare_abs = try tmp.dir.realPathFileAlloc(io, "bare", alloc);
     defer alloc.free(bare_abs);
-    const bare_z = try alloc.dupeZ(u8, bare_abs);
+    const bare_z = try alloc.dupeSentinel(u8, bare_abs, 0);
     defer alloc.free(bare_z);
     var bare_repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&bare_repo, bare_z.ptr, 1));
@@ -3122,7 +3121,7 @@ fn buildStoreWithHistory(
         const change_oid = try store.writeChange(.{
             .tree = tree_oid,
             .parents = if (have_parent) parent[0..1] else &[_]Oid{},
-            .change_id = [_]u8{@intCast(n)} ** 16,
+            .change_id = @as([16]u8, @splat(@intCast(n))),
             .timestamp = 1_700_000_000 + @as(i64, @intCast(n)),
             .tz_offset_min = 0,
             .author = "Historian <historian@example.com>",
@@ -3148,7 +3147,7 @@ test "a first push of a history compresses each file once, not once per state" {
     try tmp.dir.createDirPath(io, "bare");
     const bare_abs = try tmp.dir.realPathFileAlloc(io, "bare", alloc);
     defer alloc.free(bare_abs);
-    const bare_z = try alloc.dupeZ(u8, bare_abs);
+    const bare_z = try alloc.dupeSentinel(u8, bare_abs, 0);
     defer alloc.free(bare_z);
     var bare_repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&bare_repo, bare_z.ptr, 1));
@@ -3162,7 +3161,7 @@ test "a first push of a history compresses each file once, not once per state" {
     try tmp.dir.createDirPath(io, "work");
     const work_abs = try tmp.dir.realPathFileAlloc(io, "work", alloc);
     defer alloc.free(work_abs);
-    const work_z = try alloc.dupeZ(u8, work_abs);
+    const work_z = try alloc.dupeSentinel(u8, work_abs, 0);
     defer alloc.free(work_z);
     var work_repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&work_repo, work_z.ptr, 0));
@@ -3275,7 +3274,7 @@ test "exportHead lands on existing master branch and chains onto its tip" {
     try tmp.dir.createDirPath(io, "gitrepo");
     const abs = try tmp.dir.realPathFileAlloc(io, "gitrepo", alloc);
     defer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
 
     var repo: ?*c.git_repository = null;
@@ -3322,7 +3321,7 @@ test "pushRemote fetch-first fast-forwards an existing master branch" {
     try tmp.dir.createDirPath(io, "bare");
     const bare_abs = try tmp.dir.realPathFileAlloc(io, "bare", alloc);
     defer alloc.free(bare_abs);
-    const bare_z = try alloc.dupeZ(u8, bare_abs);
+    const bare_z = try alloc.dupeSentinel(u8, bare_abs, 0);
     defer alloc.free(bare_z);
     var bare_repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&bare_repo, bare_z.ptr, 1));
@@ -3373,7 +3372,7 @@ fn initGitOnMain(io: std.Io, alloc: std.mem.Allocator, tmp: *std.Io.Dir, name: [
     try tmp.createDirPath(io, name);
     const abs = try tmp.realPathFileAlloc(io, name, alloc);
     errdefer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
     var repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&repo, abs_z.ptr, 0));
@@ -3559,7 +3558,7 @@ test "Git import resumes after its deadline and reuses unchanged blobs" {
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(path);
-    const path_z = try alloc.dupeZ(u8, path);
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
     defer alloc.free(path_z);
     var repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&repo, path_z.ptr, 0));
@@ -3630,7 +3629,7 @@ test "importHead brings full history with parent chain" {
     try tmp.dir.createDirPath(io, "src");
     const abs = try tmp.dir.realPathFileAlloc(io, "src", alloc);
     defer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
 
     var repo: ?*c.git_repository = null;
@@ -3684,7 +3683,7 @@ test "importAll brings all branches and tags with history" {
     try tmp.dir.createDirPath(io, "src");
     const abs = try tmp.dir.realPathFileAlloc(io, "src", alloc);
     defer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
 
     var repo: ?*c.git_repository = null;
@@ -3766,7 +3765,7 @@ test "exportAll writes full history and multiple branches into fresh repo" {
         const change = object.Change{
             .tree = tree_oid,
             .parents = parents,
-            .change_id = [_]u8{@intCast(i)} ** 16,
+            .change_id = @as([16]u8, @splat(@intCast(i))),
             .timestamp = 1_700_000_000 + @as(i64, @intCast(i)),
             .tz_offset_min = 0,
             .author = "X <x@example.com>",
@@ -3802,7 +3801,7 @@ test "exportAll writes full history and multiple branches into fresh repo" {
     // main has 3 commits in order c (tip) -> b -> a.
     var main_tip: c.git_oid = undefined;
     var main_ref_buf: [64]u8 = undefined;
-    const main_ref = try std.fmt.bufPrintZ(&main_ref_buf, "refs/heads/{s}", .{branch});
+    const main_ref = try std.mem.printSentinel(&main_ref_buf, "refs/heads/{s}", .{branch}, 0);
     try check(c.git_reference_name_to_id(&main_tip, repo, main_ref.ptr));
 
     var walk: ?*c.git_revwalk = null;
@@ -3898,7 +3897,7 @@ test "import smudges lfs pointers into real content, export cleans them back" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const payload = "PAYLOAD " ** 64;
+    const payload = repeat("PAYLOAD ", 64);
 
     try tmp.dir.createDirPath(io, "src");
     const src_abs = try tmp.dir.realPathFileAlloc(io, "src", alloc);
@@ -3984,7 +3983,7 @@ test "lfs.smudge off keeps pointers verbatim through import and export" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const payload = "OTHER PAYLOAD " ** 32;
+    const payload = repeat("OTHER PAYLOAD ", 32);
 
     try tmp.dir.createDirPath(io, "src");
     const src_abs = try tmp.dir.realPathFileAlloc(io, "src", alloc);
@@ -4024,7 +4023,7 @@ test "import leaves a pointer alone when the object cannot be resolved" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const payload = "UNCACHED " ** 16;
+    const payload = repeat("UNCACHED ", 16);
 
     try tmp.dir.createDirPath(io, "src");
     const src_abs = try tmp.dir.realPathFileAlloc(io, "src", alloc);
@@ -4067,7 +4066,7 @@ test "syncColocatedTo refuses to drop git-side commits" {
     try tmp.dir.createDirPath(io, "gitrepo");
     const abs = try tmp.dir.realPathFileAlloc(io, "gitrepo", alloc);
     defer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
 
     var repo: ?*c.git_repository = null;
@@ -4113,7 +4112,7 @@ test "syncColocatedForced drops git-side commits only when asked" {
     try tmp.dir.createDirPath(io, "gitrepo");
     const abs = try tmp.dir.realPathFileAlloc(io, "gitrepo", alloc);
     defer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
 
     var repo: ?*c.git_repository = null;
@@ -4163,7 +4162,7 @@ test "forced sync replaces a rewritten chain instead of grafting it" {
     try tmp.dir.createDirPath(io, "gitrepo");
     const abs = try tmp.dir.realPathFileAlloc(io, "gitrepo", alloc);
     defer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
 
     var repo: ?*c.git_repository = null;
@@ -4187,7 +4186,7 @@ test "forced sync replaces a rewritten chain instead of grafting it" {
     const rewritten = object.Change{
         .tree = tree_oid,
         .parents = &[_]Oid{},
-        .change_id = [_]u8{9} ** 16,
+        .change_id = @as([16]u8, @splat(9)),
         .timestamp = 1_700_000_500,
         .tz_offset_min = 0,
         .author = "Remote <remote@example.com>",
@@ -4226,7 +4225,7 @@ fn writeChangeWith(
     return store.writeChange(.{
         .tree = tree_oid,
         .parents = parents,
-        .change_id = [_]u8{id} ** 16,
+        .change_id = @as([16]u8, @splat(id)),
         .timestamp = ts,
         .tz_offset_min = 0,
         .author = "Remote <remote@example.com>",
@@ -4245,7 +4244,7 @@ test "forced export repairs a chain that was already exported grafted" {
     try tmp.dir.createDirPath(io, "gitrepo");
     const abs = try tmp.dir.realPathFileAlloc(io, "gitrepo", alloc);
     defer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
 
     var repo: ?*c.git_repository = null;
@@ -4339,7 +4338,7 @@ test "rewritten export preserves unchanged ancestor commit ids" {
     try store.updateRef(branch, rewritten);
     try exportHeadRewritten(&store, abs, "master");
 
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
     var repo: ?*c.git_repository = null;
     try check(c.git_repository_open(&repo, abs_z.ptr));
@@ -4364,7 +4363,7 @@ test "pushRemote refuses when the mirror would drop fetched remote commits" {
     try tmp.dir.createDirPath(io, "bare");
     const bare_abs = try tmp.dir.realPathFileAlloc(io, "bare", alloc);
     defer alloc.free(bare_abs);
-    const bare_z = try alloc.dupeZ(u8, bare_abs);
+    const bare_z = try alloc.dupeSentinel(u8, bare_abs, 0);
     defer alloc.free(bare_z);
     var bare_repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&bare_repo, bare_z.ptr, 1));
@@ -4409,7 +4408,7 @@ test "fetchRemote picks a differently named remote branch" {
     try tmp.dir.createDirPath(io, "bare");
     const bare_abs = try tmp.dir.realPathFileAlloc(io, "bare", alloc);
     defer alloc.free(bare_abs);
-    const bare_z = try alloc.dupeZ(u8, bare_abs);
+    const bare_z = try alloc.dupeSentinel(u8, bare_abs, 0);
     defer alloc.free(bare_z);
     var bare_repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&bare_repo, bare_z.ptr, 1));
@@ -4454,7 +4453,7 @@ test "fetchRemote names the branches the remote actually has" {
     try tmp.dir.createDirPath(io, "bare");
     const bare_abs = try tmp.dir.realPathFileAlloc(io, "bare", alloc);
     defer alloc.free(bare_abs);
-    const bare_z = try alloc.dupeZ(u8, bare_abs);
+    const bare_z = try alloc.dupeSentinel(u8, bare_abs, 0);
     defer alloc.free(bare_z);
     var bare_repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&bare_repo, bare_z.ptr, 1));
@@ -4512,7 +4511,7 @@ test "lookupGitRef translates a git revision into an sdt change" {
     try tmp.dir.createDirPath(io, "gitrepo");
     const abs = try tmp.dir.realPathFileAlloc(io, "gitrepo", alloc);
     defer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
 
     var repo: ?*c.git_repository = null;
@@ -4563,7 +4562,7 @@ test "importRefChange resolves a tag or a raw sha and moves no sdt ref" {
     try tmp.dir.createDirPath(io, "src");
     const abs = try tmp.dir.realPathFileAlloc(io, "src", alloc);
     defer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
 
     var repo: ?*c.git_repository = null;
@@ -4608,7 +4607,7 @@ test "importRefChange resolves a tag or a raw sha and moves no sdt ref" {
 }
 
 fn openColocatedRepo(alloc: std.mem.Allocator, abs: []const u8) !?*c.git_repository {
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
     var repo: ?*c.git_repository = null;
     try check(c.git_repository_open(&repo, abs_z.ptr));
@@ -4659,7 +4658,7 @@ test "a commit made through git on the colocated branch becomes an sdt change" {
     var parent = try gitHeadTip(repo);
     var ref_buf: [256]u8 = undefined;
     const head_name = try gitHeadRefName(repo, &ref_buf);
-    const head_z = try alloc.dupeZ(u8, head_name);
+    const head_z = try alloc.dupeSentinel(u8, head_name, 0);
     defer alloc.free(head_z);
     const app = try commitOnto(repo, head_z.ptr, "app.txt", "from the app\n", "app: add app.txt\n", &parent, 1_700_000_100);
 
@@ -4767,7 +4766,7 @@ test "a git branch that diverged from sdt is left alone" {
     var parent = try gitHeadTip(repo);
     var ref_buf: [256]u8 = undefined;
     const head_name = try gitHeadRefName(repo, &ref_buf);
-    const head_z = try alloc.dupeZ(u8, head_name);
+    const head_z = try alloc.dupeSentinel(u8, head_name, 0);
     defer alloc.free(head_z);
     _ = try commitOnto(repo, head_z.ptr, "app.txt", "app only\n", "app only\n", &parent, 1_700_000_160);
 
@@ -4803,7 +4802,7 @@ test "absorbIfChanged does the work once per git-side change" {
     var parent = try gitHeadTip(repo);
     var ref_buf: [256]u8 = undefined;
     const head_name = try gitHeadRefName(repo, &ref_buf);
-    const head_z = try alloc.dupeZ(u8, head_name);
+    const head_z = try alloc.dupeSentinel(u8, head_name, 0);
     defer alloc.free(head_z);
     _ = try commitOnto(repo, head_z.ptr, "app.txt", "from the app\n", "app commit\n", &parent, 1_700_000_100);
 
@@ -4842,7 +4841,7 @@ test "pointColocatedHead moves git HEAD with sdt, exporting a branch git lacks" 
     var feature_tip: c.git_oid = undefined;
     try check(c.git_reference_name_to_id(&feature_tip, repo, "refs/heads/feature"));
     var main_buf: [512]u8 = undefined;
-    const main_ref = try std.fmt.bufPrintZ(&main_buf, "refs/heads/{s}", .{branch});
+    const main_ref = try std.mem.printSentinel(&main_buf, "refs/heads/{s}", .{branch}, 0);
     var main_tip: c.git_oid = undefined;
     try check(c.git_reference_name_to_id(&main_tip, repo, main_ref.ptr));
     try testing.expect(c.git_oid_equal(&feature_tip, &main_tip) != 0);
@@ -4862,7 +4861,7 @@ test "a git branch under another name stays paired with the sdt branch it mirror
     try tmp.dir.createDirPath(io, "repo");
     const abs = try tmp.dir.realPathFileAlloc(io, "repo", alloc);
     defer alloc.free(abs);
-    const abs_z = try alloc.dupeZ(u8, abs);
+    const abs_z = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(abs_z);
     var repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&repo, abs_z.ptr, 0));

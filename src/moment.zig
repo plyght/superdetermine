@@ -62,8 +62,8 @@ pub const Cause = enum {
     }
 
     pub fn fromLabel(s: []const u8) Cause {
-        inline for (@typeInfo(Cause).@"enum".fields) |f| {
-            if (std.mem.eql(u8, s, f.name)) return @field(Cause, f.name);
+        inline for (std.meta.tags(Cause)) |f| {
+            if (std.mem.eql(u8, s, @tagName(f))) return f;
         }
         return .poll;
     }
@@ -240,7 +240,7 @@ const Delta = struct {
         }
         try putU32(&out, alloc, @intCast(self.upserted.len));
         for (self.upserted) |e| {
-            try putU32(&out, alloc, @intFromEnum(e.mode));
+            try putU32(&out, alloc, @backingInt(e.mode));
             try out.appendSlice(alloc, &e.blob.bytes);
             try putU16(&out, alloc, @intCast(e.path.len));
             try out.appendSlice(alloc, e.path);
@@ -426,7 +426,7 @@ fn decodeDeltaBody(alloc: std.mem.Allocator, raw: []const u8) !Delta {
     const upserted = try alloc.alloc(object.TreeEntry, n_up);
     errdefer alloc.free(upserted);
     for (upserted) |*e| {
-        e.mode = @enumFromInt(try cur.u32v());
+        e.mode = @fromBackingInt(@intCast(try cur.u32v()));
         e.blob = try cur.oidv();
         const len = try cur.u16v();
         e.path = try cur.take(len);

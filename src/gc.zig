@@ -296,7 +296,7 @@ fn orphanedByRewrite(store: *Store, ts: i64) !struct { change: Oid, blob: Oid } 
     const change = try store.writeChange(.{
         .tree = tree,
         .parents = &.{},
-        .change_id = [_]u8{9} ** 16,
+        .change_id = @as([16]u8, @splat(9)),
         .timestamp = ts,
         .tz_offset_min = 0,
         .author = "t",
@@ -321,7 +321,7 @@ fn commitOnMain(store: *Store) !Oid {
     const change = try store.writeChange(.{
         .tree = tree,
         .parents = &.{},
-        .change_id = [_]u8{1} ** 16,
+        .change_id = @as([16]u8, @splat(1)),
         // Deliberately ancient: age must never decide the fate of history that
         // a branch still points at.
         .timestamp = 1,
@@ -411,7 +411,7 @@ test "gc sweeps orphans and keeps reachable objects" {
     const change = object.Change{
         .tree = tree_oid,
         .parents = &.{},
-        .change_id = [_]u8{0} ** 16,
+        .change_id = @as([16]u8, @splat(0)),
         .timestamp = 1,
         .tz_offset_min = 0,
         .author = "t",

@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const builtin = @import("builtin");
 const oid = @import("oid.zig");
 const object = @import("object.zig");
@@ -579,8 +580,8 @@ pub const FrameKind = enum(u8) {
     bye = 'B',
 
     pub fn fromByte(b: u8) ?FrameKind {
-        inline for (@typeInfo(FrameKind).@"enum".fields) |f| {
-            if (b == f.value) return @field(FrameKind, f.name);
+        inline for (std.meta.tags(FrameKind)) |f| {
+            if (b == @backingInt(f)) return f;
         }
         return null;
     }
@@ -663,7 +664,7 @@ pub fn encodeFrame(alloc: std.mem.Allocator, frame: Frame) ![]u8 {
 
     var out = Writer.init(alloc);
     errdefer out.deinit();
-    try out.byte(@intFromEnum(std.meta.activeTag(frame)));
+    try out.byte(@backingInt(std.meta.activeTag(frame)));
     try out.putU32(@intCast(body.list.items.len));
     try out.bytes(body.list.items);
     return out.finish();
@@ -2182,7 +2183,7 @@ fn commitFiles(
     const change = try st.writeChange(.{
         .tree = tree,
         .parents = parents,
-        .change_id = [_]u8{seed} ** 16,
+        .change_id = @as([16]u8, @splat(seed)),
         .timestamp = ts,
         .tz_offset_min = 0,
         .author = "Tester <t@example.com>",
@@ -2218,7 +2219,7 @@ test "a beacon round trips and rejects anything that is not one" {
 
     try testing.expectEqual(@as(?Beacon, null), decodeBeacon("nope"));
     try testing.expectEqual(@as(?Beacon, null), decodeBeacon(packet[0 .. packet.len - 1]));
-    try testing.expectEqual(@as(?Beacon, null), decodeBeacon(&[_]u8{0} ** beacon_len));
+    try testing.expectEqual(@as(?Beacon, null), decodeBeacon(&@as([beacon_len]u8, @splat(0))));
 
     var wrong_version = packet;
     wrong_version[beacon_magic.len] = 0xff;
@@ -2240,18 +2241,18 @@ test "the lower peer id dials and the higher one waits" {
         .st = &st,
         .opts = .{ .secret = "x" },
         .room = roomTag("x"),
-        .me = [_]u8{0} ** peer_id_len,
+        .me = @as([peer_id_len]u8, @splat(0)),
         .frontier = Frontier.init(io, alloc),
         .verdicts = VerdictPool.init(io, alloc),
         .server = undefined,
         .tcp_port = 0,
     };
-    const high: PeerId = [_]u8{0xff} ** peer_id_len;
+    const high: PeerId = @as([peer_id_len]u8, @splat(0xff));
 
     // Exactly one side dials, whichever way round the pair is looked at.
     try testing.expect(low.shouldDial(high));
     low.me = high;
-    try testing.expect(!low.shouldDial([_]u8{0} ** peer_id_len));
+    try testing.expect(!low.shouldDial(@as([peer_id_len]u8, @splat(0))));
     try testing.expect(!low.shouldDial(high));
 }
 
@@ -2323,20 +2324,20 @@ test "a truncated or unknown frame is refused rather than half read" {
 }
 
 const base_files = [_]FileSpec{
-    .{ .path = "docs/intro.md", .content = "# superdetermine\n" ** 200 },
-    .{ .path = "src/main.zig", .content = "fn main() void {}\n" ** 200 },
+    .{ .path = "docs/intro.md", .content = repeat("# superdetermine\n", 200) },
+    .{ .path = "src/main.zig", .content = repeat("fn main() void {}\n", 200) },
 };
 
 const left_files = [_]FileSpec{
-    .{ .path = "docs/intro.md", .content = "# superdetermine\n" ** 200 },
-    .{ .path = "src/main.zig", .content = "fn main() void {}\n" ** 200 },
-    .{ .path = "src/left.zig", .content = "pub const left = 1;\n" ** 200 },
+    .{ .path = "docs/intro.md", .content = repeat("# superdetermine\n", 200) },
+    .{ .path = "src/main.zig", .content = repeat("fn main() void {}\n", 200) },
+    .{ .path = "src/left.zig", .content = repeat("pub const left = 1;\n", 200) },
 };
 
 const right_files = [_]FileSpec{
-    .{ .path = "docs/intro.md", .content = "# superdetermine\n" ** 200 },
-    .{ .path = "src/main.zig", .content = "fn main() void {}\n" ** 200 },
-    .{ .path = "docs/right.md", .content = "the other side\n" ** 200 },
+    .{ .path = "docs/intro.md", .content = repeat("# superdetermine\n", 200) },
+    .{ .path = "src/main.zig", .content = repeat("fn main() void {}\n", 200) },
+    .{ .path = "docs/right.md", .content = repeat("the other side\n", 200) },
 };
 
 fn viewHash(st: *Store, alloc: std.mem.Allocator) !Oid {
@@ -2690,10 +2691,10 @@ test "every peer ranks a grading job the same way" {
         .command = verdict.commandHash("zig build test"),
     };
     var peers: [4]PeerId = .{
-        [_]u8{1} ** peer_id_len,
-        [_]u8{2} ** peer_id_len,
-        [_]u8{3} ** peer_id_len,
-        [_]u8{4} ** peer_id_len,
+        @as([peer_id_len]u8, @splat(1)),
+        @as([peer_id_len]u8, @splat(2)),
+        @as([peer_id_len]u8, @splat(3)),
+        @as([peer_id_len]u8, @splat(4)),
     };
 
     // Exactly one peer claims, whichever peer is doing the asking, and the
@@ -2729,14 +2730,14 @@ test "a peer alone in the room always claims its own work" {
         .tier = .fast,
         .command = verdict.commandHash("true"),
     };
-    const me: PeerId = [_]u8{7} ** peer_id_len;
+    const me: PeerId = @as([peer_id_len]u8, @splat(7));
     try testing.expect(claims(job, me, &.{me}));
     try testing.expect(claims(job, me, &.{}));
 }
 
 test "claims spread across the room rather than landing on one peer" {
     var peers: [4]PeerId = undefined;
-    for (&peers, 0..) |*p, i| p.* = [_]u8{@intCast(i + 1)} ** peer_id_len;
+    for (&peers, 0..) |*p, i| p.* = @as([peer_id_len]u8, @splat(@intCast(i + 1)));
 
     var wins: [4]usize = .{ 0, 0, 0, 0 };
     const cmd = verdict.commandHash("zig build test");
@@ -2776,8 +2777,8 @@ test "a roster is believed while it is being written and not after" {
     // No mesh has ever run here.
     try testing.expect(readRoster(&st, alloc, 1_000_000) == null);
 
-    const me: PeerId = [_]u8{1} ** peer_id_len;
-    const them: PeerId = [_]u8{2} ** peer_id_len;
+    const me: PeerId = @as([peer_id_len]u8, @splat(1));
+    const them: PeerId = @as([peer_id_len]u8, @splat(2));
     try writeRoster(&st, alloc, me, &.{them}, 1_000_000);
 
     const fresh = readRoster(&st, alloc, 1_000_100).?;

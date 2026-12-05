@@ -415,12 +415,12 @@ rather than instructions specific to the CI runner.
 
 ## Build from source
 
-Requires Zig 0.16.
+Requires Zig 0.17.1.
 
 ```
-zig build                       # native zig-out/bin/sdt, ReleaseFast
+zig build                       # native zig-out/bin/sdt, optimized for speed
 zig build test
-zig build -Doptimize=Debug      # slow binary, every safety check on
+zig build -Doptimize=debug      # debug binary with safety checks
 ```
 
 To reproduce the portable x86-64 Linux release build:

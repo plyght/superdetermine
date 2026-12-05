@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const object = @import("object.zig");
 const applog = @import("applog.zig");
@@ -799,7 +800,7 @@ test "a corrupt latest record blocks reuse of an older record" {
     const conflict: Conflict = .{ .base = testOid("base"), .candidates = &candidates };
     const fp = try record(&store, alloc, conflict, .{ .content = "safe" }, null);
     var fp_hex: [Oid.len * 2]u8 = undefined;
-    const bad = try std.fmt.allocPrint(alloc, "F\t{s}\t{s}\n", .{ fp.toHex(&fp_hex), "0" ** 64 });
+    const bad = try std.fmt.allocPrint(alloc, "F\t{s}\t{s}\n", .{ fp.toHex(&fp_hex), repeat("0", 64) });
     defer alloc.free(bad);
     try applog.append(&store, log_path, bad);
     try testing.expectError(Error.CorruptResolutionRecord, lookup(&store, alloc, conflict));

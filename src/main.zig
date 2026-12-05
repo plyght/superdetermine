@@ -9075,11 +9075,11 @@ test "a checkout run from a nested subdirectory writes to the repo root" {
 
     const before_path = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", alloc);
     defer alloc.free(before_path);
-    const before = try alloc.dupeZ(u8, before_path);
+    const before = try alloc.dupeSentinel(u8, before_path, 0);
     defer alloc.free(before);
     const nested_path = try tmp.dir.realPathFileAlloc(io, "repo/native", alloc);
     defer alloc.free(nested_path);
-    const nested_abs = try alloc.dupeZ(u8, nested_path);
+    const nested_abs = try alloc.dupeSentinel(u8, nested_path, 0);
     defer alloc.free(nested_abs);
 
     try std.testing.expectEqual(@as(c_int, 0), chdir(nested_abs.ptr));
@@ -9135,12 +9135,12 @@ fn divergeMain(io: std.Io, alloc: std.mem.Allocator, s: *Store, root: std.Io.Dir
 fn enterRepo(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![:0]u8 {
     const before_path = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", alloc);
     defer alloc.free(before_path);
-    const before = try alloc.dupeZ(u8, before_path);
+    const before = try alloc.dupeSentinel(u8, before_path, 0);
     errdefer alloc.free(before);
 
     const here_path = try dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(here_path);
-    const here = try alloc.dupeZ(u8, here_path);
+    const here = try alloc.dupeSentinel(u8, here_path, 0);
     defer alloc.free(here);
 
     if (chdir(here.ptr) != 0) return error.ChdirFailed;

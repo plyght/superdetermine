@@ -203,7 +203,7 @@ fn ensureAlias(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer) void {
     defer alloc.free(data);
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sibling, .data = data }) catch return;
 
-    const sib_z = alloc.dupeZ(u8, sibling) catch return;
+    const sib_z = alloc.dupeSentinel(u8, sibling, 0) catch return;
     defer alloc.free(sib_z);
     _ = std.c.chmod(sib_z, 0o755);
 
@@ -338,9 +338,9 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, current_vers
         return;
     }
 
-    const tmp_z = try alloc.dupeZ(u8, tmp);
+    const tmp_z = try alloc.dupeSentinel(u8, tmp, 0);
     defer alloc.free(tmp_z);
-    const exe_z = try alloc.dupeZ(u8, exe);
+    const exe_z = try alloc.dupeSentinel(u8, exe, 0);
     defer alloc.free(exe_z);
 
     if (std.c.chmod(tmp_z, 0o755) != 0) {
@@ -365,7 +365,7 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, current_vers
         const sibling = try std.fs.path.join(alloc, &.{ dir, "sdt" });
         defer alloc.free(sibling);
         if (std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sibling, .data = data })) |_| {
-            const sib_z = try alloc.dupeZ(u8, sibling);
+            const sib_z = try alloc.dupeSentinel(u8, sibling, 0);
             defer alloc.free(sib_z);
             _ = std.c.chmod(sib_z, 0o755);
         } else |_| {}

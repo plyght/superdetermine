@@ -1173,7 +1173,7 @@ fn changeOf(f: *Fixture, body: []const u8, parents: []const Oid) !Oid {
     return f.store.writeChange(.{
         .tree = tree,
         .parents = parents,
-        .change_id = [_]u8{7} ** 16,
+        .change_id = @as([16]u8, @splat(7)),
         .timestamp = 1_700_000_000,
         .tz_offset_min = 0,
         .author = "Someone <someone@example.com>",
@@ -1224,7 +1224,7 @@ test "a change and a moment holding the same tree share one verdict" {
     const change_oid = try f.store.writeChange(.{
         .tree = tree,
         .parents = &.{},
-        .change_id = [_]u8{9} ** 16,
+        .change_id = @as([16]u8, @splat(9)),
         .timestamp = 1_700_000_000,
         .tz_offset_min = 0,
         .author = "Someone <someone@example.com>",
@@ -1519,10 +1519,10 @@ test "the wait scales with how long the check takes" {
 /// A peer id this repo's peer would rank below, for the job `key` names.
 fn losingSelf(key: verdict.Key, them: mesh.PeerId) mesh.PeerId {
     const job = mesh.Job.fromKey(key);
-    var me: mesh.PeerId = [_]u8{0} ** mesh.peer_id_len;
+    var me: mesh.PeerId = @as([mesh.peer_id_len]u8, @splat(0));
     var i: u8 = 1;
     while (i < 255) : (i += 1) {
-        me = [_]u8{i} ** mesh.peer_id_len;
+        me = @as([mesh.peer_id_len]u8, @splat(i));
         if (!mesh.claims(job, me, &.{ me, them })) return me;
     }
     return me;
@@ -1552,7 +1552,7 @@ test "a peer that loses the claim grades anyway when the verdict never arrives" 
     defer alloc.free(m.branch);
 
     const key = keyFor(ctx, m.full_tree, .full);
-    const them: mesh.PeerId = [_]u8{0xab} ** mesh.peer_id_len;
+    const them: mesh.PeerId = @as([mesh.peer_id_len]u8, @splat(0xab));
     const me = losingSelf(key, them);
     const started = nowMillis(f.store.io);
     try mesh.writeRoster(&f.store, alloc, me, &.{them}, started);
@@ -1578,7 +1578,7 @@ test "a peer that already holds the verdict never waits" {
 
     // Losing the claim is irrelevant once the answer is in hand.
     const key = keyFor(ctx, m.full_tree, .full);
-    const them: mesh.PeerId = [_]u8{0xab} ** mesh.peer_id_len;
+    const them: mesh.PeerId = @as([mesh.peer_id_len]u8, @splat(0xab));
     const me = losingSelf(key, them);
     const started = nowMillis(f.store.io);
     try mesh.writeRoster(&f.store, alloc, me, &.{them}, started);
@@ -1604,12 +1604,12 @@ test "with no mesh there is nothing to defer to" {
     try testing.expect((try awaitClaimant(ctx, key)) == null);
 
     // A room of one is the same thing.
-    const me: mesh.PeerId = [_]u8{3} ** mesh.peer_id_len;
+    const me: mesh.PeerId = @as([mesh.peer_id_len]u8, @splat(3));
     try mesh.writeRoster(&f.store, alloc, me, &.{}, nowMillis(f.store.io));
     try testing.expect((try awaitClaimant(ctx, key)) == null);
 
     // And so is the toggle being off, even with a peer that outranks us.
-    const them: mesh.PeerId = [_]u8{0xab} ** mesh.peer_id_len;
+    const them: mesh.PeerId = @as([mesh.peer_id_len]u8, @splat(0xab));
     const loser = losingSelf(key, them);
     try mesh.writeRoster(&f.store, alloc, loser, &.{them}, nowMillis(f.store.io));
     try config.set(&f.store, "mesh.grade-claim", "off");

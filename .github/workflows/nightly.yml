@@ -86,10 +86,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Zig 0.16.0
+      - name: Install Zig 0.17.1
         run: |
-          ZIG="zig-${{ matrix.zig }}-0.16.0"
-          curl -fsSL "https://ziglang.org/download/0.16.0/${ZIG}.tar.xz" -o zig.tar.xz
+          ZIG="zig-${{ matrix.zig }}-0.17.1"
+          curl -fsSL "https://ziglang.org/download/0.17.1/${ZIG}.tar.xz" -o zig.tar.xz
           tar xf zig.tar.xz
           echo "$PWD/${ZIG}" >> "$GITHUB_PATH"
 

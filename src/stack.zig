@@ -434,7 +434,7 @@ fn commit(store: *Store, tree: Oid, parents: []const Oid, id: u8) !Oid {
     return store.writeChange(.{
         .tree = tree,
         .parents = parents,
-        .change_id = [_]u8{id} ** 16,
+        .change_id = @as([16]u8, @splat(id)),
         .timestamp = 1_700_000_000 + @as(i64, id),
         .tz_offset_min = 0,
         .author = "T <t@example.com>",

@@ -120,8 +120,8 @@ pub const Discrimination = enum {
 };
 
 fn enumFromLabel(comptime T: type, s: []const u8, fallback: T) T {
-    inline for (@typeInfo(T).@"enum".fields) |f| {
-        if (std.mem.eql(u8, s, f.name)) return @field(T, f.name);
+    inline for (std.meta.tags(T)) |f| {
+        if (std.mem.eql(u8, s, @tagName(f))) return f;
     }
     return fallback;
 }
@@ -696,7 +696,7 @@ fn fullKeyBytes(key: Key) [Oid.len + 1 + Oid.len + Oid.len]u8 {
 fn keyBytes(key: Key) [Oid.len + 1 + Oid.len]u8 {
     var out: [Oid.len + 1 + Oid.len]u8 = undefined;
     @memcpy(out[0..Oid.len], &key.tree.bytes);
-    out[Oid.len] = @intFromEnum(key.tier);
+    out[Oid.len] = @backingInt(key.tier);
     @memcpy(out[Oid.len + 1 ..], &key.command.bytes);
     return out;
 }
@@ -805,7 +805,7 @@ test "lookup crosses log blocks and skips malformed records" {
     try testing.expectEqual(null, try lookupRecentHistorical(&store, key));
     try testing.expectEqual(Result.green, (try lookup(&store, alloc, key)).?.result);
     try testing.expectEqual(Result.red, (try lookupHistorical(&store, alloc, key)).?.result);
-    try applog.append(&store, log_path, &([_]u8{'x'} ** (64 * 1024 + 3)));
+    try applog.append(&store, log_path, &(@as([(64 * 1024 + 3)]u8, @splat('x'))));
     try testing.expectEqual(Result.green, (try lookup(&store, alloc, key)).?.result);
 }
 
@@ -904,7 +904,7 @@ test "a repo that declares no inputs keeps byte-identical keys" {
 
     var expected: [Oid.len + 1 + Oid.len]u8 = undefined;
     @memcpy(expected[0..Oid.len], &tree.bytes);
-    expected[Oid.len] = @intFromEnum(Tier.full);
+    expected[Oid.len] = @backingInt(Tier.full);
     @memcpy(expected[Oid.len + 1 ..], &cmd.bytes);
     try testing.expectEqualSlices(u8, &expected, &keyBytes(key));
 

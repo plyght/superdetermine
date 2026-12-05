@@ -177,7 +177,7 @@ test "packets round-trip and reject the wrong slot or garbage" {
     try testing.expectEqual(@as(?u16, 51234), decode(&packet, 43));
     try testing.expectEqual(@as(?u16, null), decode(&packet, 44));
     try testing.expectEqual(@as(?u16, null), decode("nope", 43));
-    try testing.expectEqual(@as(?u16, null), decode(&[_]u8{0} ** packet_len, 43));
+    try testing.expectEqual(@as(?u16, null), decode(&@as([packet_len]u8, @splat(0)), 43));
 }
 
 test "a packet carries the slot and port only, never the code" {

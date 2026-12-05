@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const object = @import("object.zig");
 const diff = @import("diff.zig");
@@ -955,7 +956,7 @@ fn commitTree(store: *Store, tree: Oid, parents: []const Oid, msg: []const u8) !
     const change = object.Change{
         .tree = tree,
         .parents = parents,
-        .change_id = [_]u8{0} ** 16,
+        .change_id = @as([16]u8, @splat(0)),
         .timestamp = 1_700_000_000,
         .tz_offset_min = 0,
         .author = "T <t@e.com>",
@@ -1065,9 +1066,9 @@ test "hasConflictMarkers detects markers" {
 test "a plain-text rule is not a conflict marker" {
     // CC BY 4.0 underlines its headings with 71 `=`; an earlier check used
     // startsWith and rejected the file, which then blocked every later save.
-    const rule = "=" ** 71;
+    const rule = repeat("=", 71);
     try testing.expect(!hasConflictMarkers("Creative Commons\n" ++ rule ++ "\ntext\n"));
-    try testing.expect(!hasConflictMarkers("title\n" ++ "-" ** 40 ++ "\n"));
+    try testing.expect(!hasConflictMarkers("title\n" ++ repeat("-", 40) ++ "\n"));
     try testing.expect(!hasConflictMarkers("<<<<<<<<\nnot a marker, eight of them\n"));
     try testing.expect(!hasConflictMarkers(">>>>>>>>>>\n"));
     try testing.expect(!hasConflictMarkers("======\nsix is too few\n"));

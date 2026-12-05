@@ -125,8 +125,8 @@ pub const Primary = enum {
     }
 
     pub fn fromLabel(s: []const u8) ?Primary {
-        inline for (@typeInfo(Primary).@"enum".fields) |f| {
-            if (std.mem.eql(u8, s, f.name)) return @field(Primary, f.name);
+        inline for (std.meta.tags(Primary)) |f| {
+            if (std.mem.eql(u8, s, @tagName(f))) return f;
         }
         return null;
     }

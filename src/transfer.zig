@@ -334,7 +334,7 @@ const Fixture = struct {
         return self.store.writeChange(.{
             .tree = tree,
             .parents = parents,
-            .change_id = [_]u8{value} ** 16,
+            .change_id = @as([16]u8, @splat(value)),
             .timestamp = value,
             .tz_offset_min = 0,
             .author = "T <t@e>",

@@ -695,7 +695,7 @@ test "a sealed source never enters the tree and its sealed form always does" {
 
     const abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(abs);
-    const absz = try alloc.dupeZ(u8, abs);
+    const absz = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(absz);
     _ = setenv("XDG_CONFIG_HOME", absz.ptr, 1);
     defer _ = unsetenv("XDG_CONFIG_HOME");

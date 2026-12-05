@@ -43,8 +43,8 @@ pub const CutMode = enum {
     }
 
     pub fn fromLabel(s: []const u8) ?CutMode {
-        inline for (@typeInfo(CutMode).@"enum".fields) |f| {
-            if (std.mem.eql(u8, s, f.name)) return @field(CutMode, f.name);
+        inline for (std.meta.tags(CutMode)) |f| {
+            if (std.mem.eql(u8, s, @tagName(f))) return f;
         }
         return null;
     }

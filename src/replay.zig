@@ -216,7 +216,7 @@ const Fixture = struct {
         return self.store.writeChange(.{
             .tree = t,
             .parents = parents,
-            .change_id = [_]u8{0} ** 16,
+            .change_id = @as([16]u8, @splat(0)),
             .timestamp = 1_700_000_000,
             .tz_offset_min = 0,
             .author = "T <t@e.com>",

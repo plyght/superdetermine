@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const object = @import("object.zig");
 const ignore = @import("ignore.zig");
@@ -331,7 +332,7 @@ test "purge drops a path from every change and moves the branch" {
     const c1 = try store.writeChange(.{
         .tree = t1,
         .parents = &.{},
-        .change_id = [_]u8{1} ** 16,
+        .change_id = @as([16]u8, @splat(1)),
         .timestamp = 1,
         .tz_offset_min = 0,
         .author = "t",
@@ -340,7 +341,7 @@ test "purge drops a path from every change and moves the branch" {
     const c2 = try store.writeChange(.{
         .tree = t1,
         .parents = &[_]Oid{c1},
-        .change_id = [_]u8{2} ** 16,
+        .change_id = @as([16]u8, @splat(2)),
         .timestamp = 2,
         .tz_offset_min = 0,
         .author = "t",
@@ -375,7 +376,7 @@ test "purge drops a path from every change and moves the branch" {
     const head = try store.readChange(chain[1]);
     defer object.freeChange(alloc, head);
     try testing.expectEqualStrings("two", head.message);
-    try testing.expectEqual([_]u8{2} ** 16, head.change_id);
+    try testing.expectEqual(@as([16]u8, @splat(2)), head.change_id);
 }
 
 test "a dry run reports the same counts and changes nothing" {
@@ -397,7 +398,7 @@ test "a dry run reports the same counts and changes nothing" {
     const c = try store.writeChange(.{
         .tree = t,
         .parents = &.{},
-        .change_id = [_]u8{7} ** 16,
+        .change_id = @as([16]u8, @splat(7)),
         .timestamp = 1,
         .tz_offset_min = 0,
         .author = "t",
@@ -431,7 +432,7 @@ test "purging a path no change holds is an error, not a silent rewrite" {
     const c = try store.writeChange(.{
         .tree = t,
         .parents = &.{},
-        .change_id = [_]u8{9} ** 16,
+        .change_id = @as([16]u8, @splat(9)),
         .timestamp = 1,
         .tz_offset_min = 0,
         .author = "t",
@@ -463,7 +464,7 @@ test "purge drops the gitmap lines whose change it replaced, and keeps the rest"
     const c = try store.writeChange(.{
         .tree = t,
         .parents = &.{},
-        .change_id = [_]u8{4} ** 16,
+        .change_id = @as([16]u8, @splat(4)),
         .timestamp = 1,
         .tz_offset_min = 0,
         .author = "t",
@@ -473,9 +474,9 @@ test "purge drops the gitmap lines whose change it replaced, and keeps the rest"
 
     var c_hex: [64]u8 = undefined;
     _ = c.toHex(&c_hex);
-    const unrelated = "b" ** 64;
+    const unrelated = repeat("b", 64);
     const map = try std.fmt.allocPrint(alloc, "{s} {s}\n{s} {s}\n", .{
-        "a" ** 40, c_hex, "c" ** 40, unrelated,
+        repeat("a", 40), c_hex, repeat("c", 40), unrelated,
     });
     defer alloc.free(map);
     try store.root.writeFile(io, .{ .sub_path = "gitmap", .data = map });
@@ -509,7 +510,7 @@ test "purge leaves nothing pinning the old trees" {
     const c = try store.writeChange(.{
         .tree = t,
         .parents = &.{},
-        .change_id = [_]u8{3} ** 16,
+        .change_id = @as([16]u8, @splat(3)),
         .timestamp = 1,
         .tz_offset_min = 0,
         .author = "t",

@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const applog = @import("applog.zig");
 const config = @import("config.zig");
@@ -674,7 +675,7 @@ test "recordPull appends an oplog entry that undo reverses" {
 test "parseLsRemote reads real output and skips junk" {
     const alloc = testing.allocator;
 
-    const sha256 = "a" ** 64;
+    const sha256 = repeat("a", 64);
     const text =
         "ref: refs/heads/main\tHEAD\n" ++
         hex_a ++ "\tHEAD\n" ++

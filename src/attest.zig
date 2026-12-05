@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const proc = @import("proc.zig");
 const lfs = @import("lfs.zig");
 const verdict = @import("verdict.zig");
@@ -470,7 +471,7 @@ test "the request body is the state, the context and the warrant" {
 
 test "the token is carried on stdin and never reaches argv or the URL" {
     const alloc = testing.allocator;
-    const url = "https://api.github.com/repos/o/r/statuses/" ++ "a" ** 40;
+    const url = "https://api.github.com/repos/o/r/statuses/" ++ repeat("a", 40);
     const body = "{\"state\":\"success\"}";
     const cfg = try buildConfig(alloc, url, "ghp_secret", body);
     defer alloc.free(cfg);

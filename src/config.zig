@@ -326,7 +326,7 @@ test "global config roundtrip and local-over-global precedence" {
     // Point XDG_CONFIG_HOME at a temp dir so we don't touch the real ~/.config.
     const abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(abs);
-    const absz = try alloc.dupeZ(u8, abs);
+    const absz = try alloc.dupeSentinel(u8, abs, 0);
     defer alloc.free(absz);
     _ = setenv("XDG_CONFIG_HOME", absz.ptr, 1);
     defer _ = unsetenv("XDG_CONFIG_HOME");

@@ -11,25 +11,27 @@ pub fn build(b: *std.Build) void {
     // from source runs — produced a Debug binary whose allocator captures a
     // stack trace on every allocation. That is around 25x slower on a tree of
     // any size. The default is the mode we ship.
-    const optimize = b.option(
-        std.builtin.OptimizeMode,
+    const optimize_name = b.option(
+        []const u8,
         "optimize",
         "Prioritize performance, safety, or binary size",
-    ) orelse .ReleaseFast;
-    const apricot_dep = b.dependency("apricot", .{
-        .target = target,
-        .optimize = optimize,
-    });
+    );
+    const optimize: std.lang.Optimize = if (optimize_name) |name|
+        std.lang.Optimize.fromString(name) orelse std.debug.panic("unknown optimize mode: {s}", .{name})
+    else
+        .fast;
+    const apricot_source = b.option(std.Build.LazyPath, "apricot-source", "Path to a local Apricot checkout");
+    const apricot_mod = apricotModule(b, target, optimize, apricot_source) orelse return;
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = optimize != .Debug,
+        .strip = optimize != .debug,
         .link_libc = true,
     });
     linkLibgit2(b, exe_mod, target, optimize);
-    exe_mod.addImport("apricot", apricot_dep.module("apricot"));
+    exe_mod.addImport("apricot", apricot_mod);
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", zon.version);
@@ -52,7 +54,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
     const run_step = b.step("run", "Run the sdt binary");
     run_step.dependOn(&run_cmd.step);
 
@@ -60,15 +62,12 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         // Tests always run in Debug for leak detection and safety checks.
-        .optimize = .Debug,
+        .optimize = .debug,
         .link_libc = true,
     });
-    linkLibgit2(b, test_mod, target, .Debug);
-    const apricot_test_dep = b.dependency("apricot", .{
-        .target = target,
-        .optimize = .Debug,
-    });
-    test_mod.addImport("apricot", apricot_test_dep.module("apricot"));
+    linkLibgit2(b, test_mod, target, .debug);
+    const apricot_test_mod = apricotModule(b, target, .debug, apricot_source) orelse return;
+    test_mod.addImport("apricot", apricot_test_mod);
     test_mod.addOptions("build_options", build_options);
     const test_filters = b.option(
         []const []const u8,
@@ -80,7 +79,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 
-    const fmt_paths = &[_][]const u8{ "src", "build.zig" };
+    const fmt_paths = b.pathList(&.{ "src", "build.zig" });
     const fmt = b.addFmt(.{ .paths = fmt_paths });
     const fmt_step = b.step("fmt", "Format the source tree");
     fmt_step.dependOn(&fmt.step);
@@ -102,11 +101,26 @@ pub fn build(b: *std.Build) void {
     check_step.dependOn(&run_tests.step);
 }
 
+fn apricotModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    source: ?std.Build.LazyPath,
+) ?*std.Build.Module {
+    if (source) |root| return b.createModule(.{
+        .root_source_file = root.path(b, "src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const dependency = b.lazyDependency("apricot", .{ .target = target, .optimize = optimize }) orelse return null;
+    return dependency.module("apricot");
+}
+
 fn linkLibgit2(
     b: *std.Build,
     m: *std.Build.Module,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 ) void {
     // Build libgit2 (and its bundled deps) from source and statically link it,
     // so the released binary carries no runtime dependency on libgit2.
@@ -114,5 +128,5 @@ fn linkLibgit2(
         .target = target,
         .optimize = optimize,
     });
-    m.linkLibrary(libgit2.artifact("git2"));
+    m.addImport("git2", libgit2.module("git2"));
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const proc = @import("proc.zig");
 const ignore = @import("ignore.zig");
 const object = @import("object.zig");
@@ -1187,7 +1188,7 @@ test "parsePointer rejects non-pointers" {
     try testing.expect(parsePointer("version 1.2.3\nfoo bar\n") == null);
     try testing.expect(parsePointer("version https://git-lfs.github.com/spec/v1\nsize 5\n") == null);
     try testing.expect(parsePointer("version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 5\n") == null);
-    try testing.expect(parsePointer("version https://git-lfs.github.com/spec/v1\noid sha256:" ++ ("A" ** 64) ++ "\nsize 5\n") == null);
+    try testing.expect(parsePointer("version https://git-lfs.github.com/spec/v1\noid sha256:" ++ (repeat("A", 64)) ++ "\nsize 5\n") == null);
     var binary = [_]u8{ 'v', 'e', 'r', 0, 's' };
     try testing.expect(parsePointer(&binary) == null);
 }
@@ -1296,8 +1297,8 @@ test "objectRelPath matches the git-lfs layout" {
 test "batch request body is well formed json" {
     const alloc = testing.allocator;
     const reqs = [_]Request{
-        .{ .oid_hex = "aa" ** 32, .size = 10 },
-        .{ .oid_hex = "bb" ** 32, .size = 20 },
+        .{ .oid_hex = repeat("aa", 32), .size = 10 },
+        .{ .oid_hex = repeat("bb", 32), .size = 20 },
     };
     const body = try buildBatchBody(alloc, .upload, &reqs);
     defer alloc.free(body);
@@ -1340,7 +1341,7 @@ test "session caches, reads and verifies objects" {
     defer alloc.free(back);
     try testing.expectEqualStrings("large payload", back);
 
-    const bogus = "0" ** 64;
+    const bogus = repeat("0", 64);
     try testing.expect(!session.hasObject(bogus));
     try testing.expect((try session.readObject(bogus)) == null);
 

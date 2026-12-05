@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const object = @import("object.zig");
 const store = @import("store.zig");
@@ -1167,8 +1168,8 @@ pub fn serveDir(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, port: u16
 const testing = std.testing;
 
 fn seedRepo(st: *Store) !Oid {
-    const a_blob = try st.writeFileContent("fn main() void {}\n" ** 64);
-    const b_blob = try st.writeFileContent("pub const x = 42;\n" ** 64);
+    const a_blob = try st.writeFileContent(repeat("fn main() void {}\n", 64));
+    const b_blob = try st.writeFileContent(repeat("pub const x = 42;\n", 64));
     const env_blob = try st.writeFileContent("API_KEY=gr1:AAAA\n");
 
     var entries = [_]object.TreeEntry{
@@ -1182,7 +1183,7 @@ fn seedRepo(st: *Store) !Oid {
     const first = try st.writeChange(.{
         .tree = tree_oid,
         .parents = &[_]Oid{},
-        .change_id = [_]u8{1} ** 16,
+        .change_id = @as([16]u8, @splat(1)),
         .timestamp = 1_700_000_000,
         .tz_offset_min = 0,
         .author = "Tester <t@example.com>",
@@ -1191,7 +1192,7 @@ fn seedRepo(st: *Store) !Oid {
     const second = try st.writeChange(.{
         .tree = tree_oid,
         .parents = &[_]Oid{first},
-        .change_id = [_]u8{2} ** 16,
+        .change_id = @as([16]u8, @splat(2)),
         .timestamp = 1_700_000_100,
         .tz_offset_min = 0,
         .author = "Tester <t@example.com>",
@@ -1202,8 +1203,8 @@ fn seedRepo(st: *Store) !Oid {
 }
 
 test "share id and blinded names are stable and key dependent" {
-    const a: ShareKey = [_]u8{7} ** key_len;
-    const b: ShareKey = [_]u8{8} ** key_len;
+    const a: ShareKey = @as([key_len]u8, @splat(7));
+    const b: ShareKey = @as([key_len]u8, @splat(8));
 
     var buf_a: [id_len]u8 = undefined;
     var buf_b: [id_len]u8 = undefined;
@@ -1229,7 +1230,7 @@ test "share id and blinded names are stable and key dependent" {
 
 test "url roundtrip and the key never reaches the wire" {
     const alloc = testing.allocator;
-    const s: ShareKey = [_]u8{3} ** key_len;
+    const s: ShareKey = @as([key_len]u8, @splat(3));
 
     const url = try encodeUrl(alloc, "https://share.example.com/", s);
     defer alloc.free(url);
@@ -1274,7 +1275,7 @@ test "url roundtrip and the key never reaches the wire" {
 
 test "malformed urls and mismatched ids are rejected" {
     const alloc = testing.allocator;
-    const s: ShareKey = [_]u8{4} ** key_len;
+    const s: ShareKey = @as([key_len]u8, @splat(4));
 
     try testing.expectError(Error.BadUrl, parseUrl(alloc, "https://x/r/abcdabcd"));
     try testing.expectError(Error.BadUrl, parseUrl(alloc, "https://x/r/abcdabcd#nope"));
@@ -1304,7 +1305,7 @@ test "directory export is deterministic and hides real names" {
     defer st.deinit();
     const tip = try seedRepo(&st);
 
-    const s: ShareKey = [_]u8{5} ** key_len;
+    const s: ShareKey = @as([key_len]u8, @splat(5));
     try exportDir(&st, alloc, io, s, out_a.dir, &.{"main"});
     try exportDir(&st, alloc, io, s, out_b.dir, &.{"main"});
 
@@ -1349,7 +1350,7 @@ test "bundle roundtrips into a fresh store" {
     defer src.deinit();
     const tip = try seedRepo(&src);
 
-    const s: ShareKey = [_]u8{6} ** key_len;
+    const s: ShareKey = @as([key_len]u8, @splat(6));
     const bytes = try buildBundle(&src, alloc, s, &.{"main"});
     defer alloc.free(bytes);
     try testing.expect(std.mem.startsWith(u8, bytes, bundle_magic));
@@ -1416,8 +1417,8 @@ test "a wrong key cannot open a bundle" {
     defer src.deinit();
     _ = try seedRepo(&src);
 
-    const s: ShareKey = [_]u8{9} ** key_len;
-    const other: ShareKey = [_]u8{10} ** key_len;
+    const s: ShareKey = @as([key_len]u8, @splat(9));
+    const other: ShareKey = @as([key_len]u8, @splat(10));
     const bytes = try buildBundle(&src, alloc, s, &.{"main"});
     defer alloc.free(bytes);
 
@@ -1445,7 +1446,7 @@ test "tampering with a record is detected" {
     defer src.deinit();
     _ = try seedRepo(&src);
 
-    const s: ShareKey = [_]u8{11} ** key_len;
+    const s: ShareKey = @as([key_len]u8, @splat(11));
     const bytes = try buildBundle(&src, alloc, s, &.{"main"});
     defer alloc.free(bytes);
 
@@ -1465,7 +1466,7 @@ test "tampering with a record is detected" {
 
 test "a host that swaps object bodies is rejected" {
     const alloc = testing.allocator;
-    const s: ShareKey = [_]u8{12} ** key_len;
+    const s: ShareKey = @as([key_len]u8, @splat(12));
     const prk = prkOf(s);
 
     const real = Oid.ofBytes("the real object");
@@ -1541,7 +1542,7 @@ test "http share roundtrip over a live socket" {
     defer src.deinit();
     const tip = try seedRepo(&src);
 
-    const s: ShareKey = [_]u8{13} ** key_len;
+    const s: ShareKey = @as([key_len]u8, @splat(13));
     try exportDir(&src, alloc, io, s, hosted.dir, &.{"main"});
 
     const port: u16 = 47833;
@@ -1610,7 +1611,7 @@ test "state root text roundtrip carries the check and the verdict" {
     try testing.expectEqual(@as(u16, 2), back.verdict.?.relevance_hit);
     try testing.expect(back.verdict.?.command.eql(verdict.commandHash("zig build test")));
 
-    const bare = (try parseStateRoot(alloc, "version 1\nstate " ++ ("1f" ** Oid.len) ++ "\n")) orelse
+    const bare = (try parseStateRoot(alloc, "version 1\nstate " ++ (repeat("1f", Oid.len)) ++ "\n")) orelse
         return error.TestUnexpectedResult;
     defer bare.deinit(alloc);
     try testing.expectEqualStrings("", bare.check);
@@ -1618,7 +1619,7 @@ test "state root text roundtrip carries the check and the verdict" {
 
     try testing.expect((try parseStateRoot(alloc, "version 1\nmain abc\n")) == null);
     try testing.expectError(Error.BadRoot, parseStateRoot(alloc, "version 1\nstate zz\n"));
-    try testing.expectError(Error.BadRoot, parseStateRoot(alloc, "version 1\nstate " ++ ("00" ** Oid.len) ++ "\n"));
+    try testing.expectError(Error.BadRoot, parseStateRoot(alloc, "version 1\nstate " ++ (repeat("00", Oid.len)) ++ "\n"));
 }
 
 test "a state bundle carries one tree and arrives as a state, not a branch" {
@@ -1636,7 +1637,7 @@ test "a state bundle carries one tree and arrives as a state, not a branch" {
     const change = try src.readChange(tip);
     defer object.freeChange(alloc, change);
 
-    const s: ShareKey = [_]u8{9} ** key_len;
+    const s: ShareKey = @as([key_len]u8, @splat(9));
     const bytes = try buildStateBundle(&src, alloc, s, .{
         .tree = change.tree,
         .check = "zig build test",
@@ -1686,7 +1687,7 @@ test "bundle restore lands on the branch the bundle carries" {
     const tip = try seedRepo(&src);
     try src.updateRef("trunk", tip);
 
-    const s: ShareKey = [_]u8{9} ** key_len;
+    const s: ShareKey = @as([key_len]u8, @splat(9));
     const bytes = try buildBundle(&src, alloc, s, &.{});
     defer alloc.free(bytes);
 

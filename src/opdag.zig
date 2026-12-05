@@ -49,7 +49,7 @@ pub const View = struct {
     pub fn encode(self: View, alloc: std.mem.Allocator) ![]u8 {
         var w = Writer.init(alloc);
         errdefer w.deinit();
-        try w.byte(@intFromEnum(Kind.view));
+        try w.byte(@backingInt(Kind.view));
         try w.putU16(@intCast(self.head_branch.len));
         try w.bytes(self.head_branch);
         try w.putU32(@intCast(self.refs.len));
@@ -108,7 +108,7 @@ pub const Operation = struct {
     pub fn encode(self: Operation, alloc: std.mem.Allocator) ![]u8 {
         var w = Writer.init(alloc);
         errdefer w.deinit();
-        try w.byte(@intFromEnum(Kind.operation));
+        try w.byte(@backingInt(Kind.operation));
         try w.putU32(@intCast(self.parents.len));
         for (self.parents) |p| try w.oid(p);
         try w.oid(self.view);
@@ -627,7 +627,7 @@ const Reader = struct {
     }
     fn expectTag(self: *Reader, kind: Kind) !void {
         const b = try self.slice(1);
-        if (b[0] != @intFromEnum(kind)) return error.WrongKind;
+        if (b[0] != @backingInt(kind)) return error.WrongKind;
     }
     fn takeU16(self: *Reader) !u16 {
         return std.mem.readInt(u16, (try self.slice(2))[0..2], .big);

@@ -98,8 +98,8 @@ pub const MessageKind = enum(u8) {
 
     /// The kind for a tag byte, or null if this version does not know it.
     pub fn fromByte(b: u8) ?MessageKind {
-        inline for (@typeInfo(MessageKind).@"enum".fields) |f| {
-            if (b == f.value) return @field(MessageKind, f.name);
+        inline for (std.meta.tags(MessageKind)) |f| {
+            if (b == @backingInt(f)) return f;
         }
         return null;
     }
@@ -241,7 +241,7 @@ pub fn encode(alloc: std.mem.Allocator, msg: Message) ![]u8 {
             try body.oid(f.full_tree);
             try body.putU32(@intCast(f.entries.len));
             for (f.entries) |e| {
-                try body.putU32(@intFromEnum(e.mode));
+                try body.putU32(@backingInt(e.mode));
                 try body.oid(e.blob);
                 try body.putU16(@intCast(e.path.len));
                 try body.bytes(e.path);
@@ -303,7 +303,7 @@ pub fn encode(alloc: std.mem.Allocator, msg: Message) ![]u8 {
 
     var out = Writer.init(alloc);
     errdefer out.deinit();
-    try out.byte(@intFromEnum(std.meta.activeTag(msg)));
+    try out.byte(@backingInt(std.meta.activeTag(msg)));
     try out.putU32(@intCast(body.list.items.len));
     try out.bytes(body.list.items);
     return out.finish();
@@ -338,7 +338,7 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) !Message {
                 alloc.free(entries);
             }
             while (filled < n) : (filled += 1) {
-                const mode: object.Mode = @enumFromInt(try body.takeU32());
+                const mode: object.Mode = @fromBackingInt(@intCast(try body.takeU32()));
                 const blob = try body.oid();
                 const plen = try body.takeU16();
                 const path = try alloc.dupe(u8, try body.slice(plen));
@@ -478,12 +478,12 @@ pub fn freeMessage(alloc: std.mem.Allocator, msg: Message) void {
 }
 
 fn enumByte(comptime T: type, v: T) u8 {
-    return @intCast(@intFromEnum(v));
+    return @intCast(@backingInt(v));
 }
 
 fn enumOf(comptime T: type, b: u8) Error!T {
-    if (b >= @typeInfo(T).@"enum".fields.len) return Error.BadFrame;
-    return @enumFromInt(b);
+    if (b >= @typeInfo(T).@"enum".field_names.len) return Error.BadFrame;
+    return @fromBackingInt(@intCast(b));
 }
 
 // --- note targets ---
@@ -755,8 +755,8 @@ test {
 }
 
 const sample_entries = [_]object.TreeEntry{
-    .{ .mode = .regular, .path = "src/live.zig", .blob = .{ .bytes = [_]u8{0xa1} ** Oid.len } },
-    .{ .mode = .executable, .path = "bin/run", .blob = .{ .bytes = [_]u8{0xb2} ** Oid.len } },
+    .{ .mode = .regular, .path = "src/live.zig", .blob = .{ .bytes = @as([Oid.len]u8, @splat(0xa1)) } },
+    .{ .mode = .executable, .path = "bin/run", .blob = .{ .bytes = @as([Oid.len]u8, @splat(0xb2)) } },
 };
 
 fn sampleMoment() Message {
@@ -789,13 +789,13 @@ fn sampleHandoff() Message {
 }
 
 const sample_refs = [_]RefAdvert{
-    .{ .name = "main", .tip = .{ .bytes = [_]u8{0xc1} ** Oid.len } },
-    .{ .name = "dev", .tip = .{ .bytes = [_]u8{0xc2} ** Oid.len } },
+    .{ .name = "main", .tip = .{ .bytes = @as([Oid.len]u8, @splat(0xc1)) } },
+    .{ .name = "dev", .tip = .{ .bytes = @as([Oid.len]u8, @splat(0xc2)) } },
 };
 const sample_oids = [_]Oid{
-    .{ .bytes = [_]u8{0xd1} ** Oid.len },
-    .{ .bytes = [_]u8{0xd2} ** Oid.len },
-    .{ .bytes = [_]u8{0xd3} ** Oid.len },
+    .{ .bytes = @as([Oid.len]u8, @splat(0xd1)) },
+    .{ .bytes = @as([Oid.len]u8, @splat(0xd2)) },
+    .{ .bytes = @as([Oid.len]u8, @splat(0xd3)) },
 };
 
 fn sampleHello() Message {
@@ -836,7 +836,7 @@ test "a moment frame round trips exactly" {
 test "a moment frame with no entries round trips" {
     const alloc = testing.allocator;
     const msg = Message{ .moment = .{
-        .id = [_]u8{0} ** 8,
+        .id = @as([8]u8, @splat(0)),
         .ms = -1,
         .full_tree = Oid.zero(),
         .entries = &.{},
@@ -868,18 +868,18 @@ test "a verdict frame round trips with all three warrant axes" {
 
 test "every verdict enum combination survives the wire" {
     const alloc = testing.allocator;
-    inline for (@typeInfo(verdict.Tier).@"enum".fields) |tier| {
-        inline for (@typeInfo(verdict.Result).@"enum".fields) |result| {
-            inline for (@typeInfo(verdict.Independence).@"enum".fields) |ind| {
-                inline for (@typeInfo(verdict.Discrimination).@"enum".fields) |dis| {
+    inline for (std.meta.tags(verdict.Tier)) |tier| {
+        inline for (std.meta.tags(verdict.Result)) |result| {
+            inline for (std.meta.tags(verdict.Independence)) |ind| {
+                inline for (std.meta.tags(verdict.Discrimination)) |dis| {
                     const msg = Message{ .verdict = .{
                         .tree = Oid.ofBytes("t"),
-                        .tier = @field(verdict.Tier, tier.name),
-                        .result = @field(verdict.Result, result.name),
-                        .independence = @field(verdict.Independence, ind.name),
+                        .tier = tier,
+                        .result = result,
+                        .independence = ind,
                         .relevance_hit = 0,
                         .relevance_total = 0,
-                        .discrimination = @field(verdict.Discrimination, dis.name),
+                        .discrimination = dis,
                     } };
                     const enc = try encode(alloc, msg);
                     defer alloc.free(enc);
