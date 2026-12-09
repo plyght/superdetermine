@@ -32,12 +32,47 @@ pub fn list(store: *Store, alloc: std.mem.Allocator) ![][]u8 {
         names.deinit(alloc);
     }
 
-    var it = dir.iterate();
+    var it = try dir.walk(alloc);
+    defer it.deinit();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        try names.append(alloc, try alloc.dupe(u8, entry.name));
+        const name = try alloc.dupe(u8, entry.path);
+        errdefer alloc.free(name);
+        try names.append(alloc, name);
     }
     return names.toOwnedSlice(alloc);
+}
+
+pub fn validateRefName(name: []const u8) !void {
+    var components = std.mem.splitScalar(u8, name, '/');
+    while (components.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or
+            std.mem.indexOfScalar(u8, part, 0) != null) return Store.Error.InvalidRef;
+    }
+}
+
+pub fn prepareRefPath(store: *Store, name: []const u8) !void {
+    try validateRefName(name);
+    if (std.fs.path.dirnamePosix(name)) |dir| {
+        var buf: [256]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "refs/heads/{s}", .{dir});
+        try store.root.createDirPath(store.io, path);
+    }
+}
+
+pub fn removeRef(store: *Store, name: []const u8) !void {
+    try validateRefName(name);
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "refs/heads/{s}", .{name});
+    store.root.deleteFile(store.io, path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => {},
+        else => return err,
+    };
+    var parent = std.fs.path.dirnamePosix(path);
+    while (parent) |dir| : (parent = std.fs.path.dirnamePosix(dir)) {
+        if (std.mem.eql(u8, dir, "refs/heads")) break;
+        store.root.deleteDir(store.io, dir) catch break;
+    }
 }
 
 /// Create a new branch at the current HEAD branch's tip. Does not switch.
@@ -46,6 +81,7 @@ pub fn create(store: *Store, name: []const u8) !void {
     const branch = try store.headBranch();
     defer store.alloc.free(branch);
     const tip = try store.readRef(branch);
+    try prepareRefPath(store, name);
     try store.updateRef(name, tip);
 }
 
@@ -61,8 +97,8 @@ pub fn switchTo(store: *Store, work_dir: std.Io.Dir, name: []const u8) !void {
     const change = try store.readChange(try store.readRef(name));
     defer object.freeChange(store.alloc, change);
     try lazy.ensureTree(store, change.tree);
+    try workspace.checkoutForSwitch(store, work_dir, from_tree, change.tree);
     try store.setHeadBranch(name);
-    try workspace.checkout(store, work_dir, from_tree, change.tree);
 }
 
 /// The tree the current branch's tip holds, or null when HEAD is unborn or
@@ -315,6 +351,46 @@ test "switching never removes an untracked file" {
     const loose = try wt.readFileAlloc(io, "untracked.txt", alloc, .unlimited);
     defer alloc.free(loose);
     try testing.expectEqualStrings("never saved", loose);
+}
+
+test "switch validates a directory replacement before removing tracked files" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    try tmp.dir.createDirPath(io, "shape");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shape/tracked", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared", .data = "untouched" });
+    _ = try workspace.snapshot(&store, tmp.dir, "Test <t@x>", "main", 1);
+
+    try create(&store, "side");
+    try switchTo(&store, tmp.dir, "side");
+    try tmp.dir.deleteFile(io, "shape/tracked");
+    try tmp.dir.deleteDir(io, "shape");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shape", .data = "new" });
+    _ = try workspace.snapshot(&store, tmp.dir, "Test <t@x>", "side", 2);
+    try switchTo(&store, tmp.dir, "main");
+
+    const shared = try tmp.dir.statFile(io, "shared", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "shape/local", .data = "untracked" });
+    try testing.expectError(error.CheckoutWouldOverwriteUntracked, switchTo(&store, tmp.dir, "side"));
+    const head = try store.headBranch();
+    defer alloc.free(head);
+    try testing.expectEqualStrings("main", head);
+    try tmp.dir.access(io, "shape/tracked", .{});
+    try tmp.dir.access(io, "shape/local", .{});
+
+    try tmp.dir.deleteFile(io, "shape/local");
+    try switchTo(&store, tmp.dir, "side");
+    const got = try tmp.dir.readFileAlloc(io, "shape", alloc, .unlimited);
+    defer alloc.free(got);
+    try testing.expectEqualStrings("new", got);
+    const unchanged = try tmp.dir.statFile(io, "shared", .{});
+    try testing.expectEqual(shared.inode, unchanged.inode);
+    try testing.expectEqual(shared.mtime, unchanged.mtime);
 }
 
 test "cow worktree" {

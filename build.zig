@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) void {
         .fast;
     const apricot_source = b.option(std.Build.LazyPath, "apricot-source", "Path to a local Apricot checkout");
     const apricot_mod = apricotModule(b, target, optimize, apricot_source) orelse return;
+    const libdeflate = buildLibdeflate(b, target);
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -31,6 +32,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     linkLibgit2(b, exe_mod, target, optimize);
+    exe_mod.linkLibrary(libdeflate);
     exe_mod.addImport("apricot", apricot_mod);
 
     const build_options = b.addOptions();
@@ -66,6 +68,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     linkLibgit2(b, test_mod, target, .debug);
+    test_mod.linkLibrary(libdeflate);
     const apricot_test_mod = apricotModule(b, target, .debug, apricot_source) orelse return;
     test_mod.addImport("apricot", apricot_test_mod);
     test_mod.addOptions("build_options", build_options);
@@ -127,6 +130,48 @@ fn linkLibgit2(
     const libgit2 = b.dependency("libgit2", .{
         .target = target,
         .optimize = optimize,
+        .@"enable-ssh" = true,
     });
+    if (target.result.os.tag.isDarwin() or target.result.os.tag == .linux) {
+        for (libgit2.artifact("git2").root_module.link_objects.items) |link| {
+            if (link == .other_step and std.mem.eql(u8, link.other_step.name, "ssh2")) {
+                link.other_step.root_module.addCMacro("HAVE_SYS_UN_H", "1");
+                link.other_step.root_module.addCMacro("HAVE_O_NONBLOCK", "1");
+                link.other_step.root_module.addCMacro("HAVE_POLL", "1");
+            }
+        }
+    }
     m.addImport("git2", libgit2.module("git2"));
+}
+
+fn buildLibdeflate(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const upstream = b.dependency("libdeflate", .{});
+    const lib = b.addLibrary(.{
+        .name = "deflate",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = .fast,
+            .link_libc = true,
+        }),
+    });
+    lib.root_module.addCSourceFiles(.{
+        .root = upstream.path(""),
+        .files = &.{
+            "lib/adler32.c",
+            "lib/arm/cpu_features.c",
+            "lib/crc32.c",
+            "lib/deflate_compress.c",
+            "lib/deflate_decompress.c",
+            "lib/gzip_compress.c",
+            "lib/gzip_decompress.c",
+            "lib/utils.c",
+            "lib/x86/cpu_features.c",
+            "lib/zlib_compress.c",
+            "lib/zlib_decompress.c",
+        },
+        .flags = &.{"-O2"},
+    });
+    lib.installHeader(upstream.path("libdeflate.h"), "libdeflate.h");
+    return lib;
 }

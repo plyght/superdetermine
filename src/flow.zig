@@ -3,7 +3,6 @@ const oid = @import("oid.zig");
 const object = @import("object.zig");
 const moment = @import("moment.zig");
 const verdict = @import("verdict.zig");
-const workspace = @import("workspace.zig");
 const config = @import("config.zig");
 const oplog = @import("oplog.zig");
 const Store = @import("store.zig").Store;
@@ -145,9 +144,7 @@ pub fn cutAt(
     _ = work_dir;
     const alloc = store.alloc;
 
-    const entries = try moment.entriesOf(store, m);
-    defer workspace.freeTreeEntries(alloc, entries);
-    const tree_oid = try store.writeTree(.{ .entries = entries });
+    const tree_oid = try moment.storeFullTree(store, m);
 
     const branch = try store.headBranch();
     defer alloc.free(branch);
@@ -483,6 +480,30 @@ test "cutAt creates a change on the branch whose tree is the moment's tree" {
 
     try oplog.undo(&store, null);
     try testing.expect(!store.refExists("main"));
+}
+
+test "cutAt retains the verified directory keyframe OID" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(std.testing.io, alloc, tmp.dir);
+    defer store.deinit();
+    const blob = try store.writeFileContent("snapshot");
+    const child = try store.writeDirectory(&.{.{ .name = "file", .mode = .regular, .id = blob }});
+    const tree = try store.writeDirectory(&.{.{ .name = "sub", .mode = null, .id = child }});
+    const state: moment.Moment = .{
+        .id = @splat(0),
+        .ms = 0,
+        .full_tree = tree,
+        .repr = tree,
+        .kind = .keyframe,
+        .cause = .save,
+        .branch = "main",
+    };
+    const change_id = try cutAt(&store, tmp.dir, state, "Tester", "directory state", 1);
+    const change = try store.readChange(change_id);
+    defer object.freeChange(alloc, change);
+    try std.testing.expect(change.tree.eql(tree));
 }
 
 test "a second cut parents onto the first" {

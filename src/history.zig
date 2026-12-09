@@ -6,6 +6,8 @@ const replay = @import("replay.zig");
 const merge = @import("merge.zig");
 const oplog = @import("oplog.zig");
 const diff = @import("diff.zig");
+const branches = @import("branches.zig");
+const moment = @import("moment.zig");
 const Oid = oid.Oid;
 const Store = store_mod.Store;
 
@@ -118,17 +120,24 @@ pub fn changeOfMoment(store: *Store, alloc: std.mem.Allocator, id: []const u8, f
     var stack: std.ArrayList(Oid) = .empty;
     defer stack.deinit(alloc);
 
-    var heads = store.root.openDir(store.io, "refs/heads", .{ .iterate = true }) catch return Error.NotAChange;
-    defer heads.close(store.io);
-    var it = heads.iterate();
-    while (try it.next(store.io)) |entry| {
-        if (entry.kind != .file) continue;
-        const tip = store.readRef(entry.name) catch continue;
+    const names = branches.list(store, alloc) catch |err| switch (err) {
+        error.FileNotFound => return Error.NotAChange,
+        else => return err,
+    };
+    defer {
+        for (names) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    for (names) |name| {
+        const tip = store.readRef(name) catch continue;
         try stack.append(alloc, tip);
     }
 
     var seen = std.AutoHashMap([Oid.len]u8, void).init(alloc);
     defer seen.deinit();
+    const Candidate = struct { change: Oid, tree: Oid };
+    var candidates: std.ArrayList(Candidate) = .empty;
+    defer candidates.deinit(alloc);
 
     var by_tree: ?Oid = null;
     while (stack.pop()) |cur| {
@@ -137,10 +146,70 @@ pub fn changeOfMoment(store: *Store, alloc: std.mem.Allocator, id: []const u8, f
         if (id.len != 0 and id.len <= Oid.len and std.mem.eql(u8, cur.bytes[0..id.len], id)) return cur;
         const change = store.readChange(cur) catch continue;
         defer object.freeChange(alloc, change);
-        if (by_tree == null and change.tree.eql(full_tree)) by_tree = cur;
+        if (by_tree == null) {
+            if (change.tree.eql(full_tree)) {
+                by_tree = cur;
+            } else {
+                try candidates.append(alloc, .{ .change = cur, .tree = change.tree });
+            }
+        }
         for (change.parents) |p| try stack.append(alloc, p);
     }
-    return by_tree orelse Error.NotAChange;
+    if (by_tree) |matched| return matched;
+    if (candidates.items.len == 0) return Error.NotAChange;
+
+    const entries = (try momentTreeEntries(store, full_tree)) orelse return Error.NotAChange;
+    const tree: object.Tree = .{ .entries = entries };
+    defer object.freeTree(store.alloc, tree);
+    const legacy = try tree.encode(store.alloc);
+    defer store.alloc.free(legacy);
+    const flat_id = Oid.ofBytes(legacy);
+    const directory_id = try object.Directory.treeOid(store.alloc, tree);
+    for (candidates.items) |candidate| {
+        if (candidate.tree.eql(flat_id) or candidate.tree.eql(directory_id)) return candidate.change;
+    }
+
+    const empty_directory = try object.Directory.treeOid(store.alloc, .{ .entries = &.{} });
+    if (!store.has(empty_directory)) return Error.NotAChange;
+    seen.clearRetainingCapacity();
+    for (candidates.items) |candidate| {
+        if ((try seen.getOrPut(candidate.tree.bytes)).found_existing or store.hasPackedTree(candidate.tree)) continue;
+        const raw = store.readRawLocal(candidate.tree) catch |err| switch (err) {
+            Store.Error.ObjectNotFound => continue,
+            else => return err,
+        };
+        defer store.alloc.free(raw);
+        if (!object.Directory.isEncoding(raw)) continue;
+        const other = try store.decodeTree(candidate.tree, raw);
+        defer object.freeTree(store.alloc, other);
+        if (treesEqual(tree, other)) return candidate.change;
+    }
+    return Error.NotAChange;
+}
+
+fn momentTreeEntries(store: *Store, tree: Oid) !?[]const object.TreeEntry {
+    if (store.readRawLocal(tree)) |raw| {
+        defer store.alloc.free(raw);
+        return (try store.decodeTree(tree, raw)).entries;
+    } else |err| switch (err) {
+        Store.Error.ObjectNotFound => {},
+        else => return err,
+    }
+
+    const history = try moment.readAll(store, store.alloc);
+    defer moment.freeMoments(store.alloc, history);
+    for (history) |capture| {
+        if (capture.full_tree.eql(tree)) return try moment.entriesOf(store, capture);
+    }
+    return null;
+}
+
+fn treesEqual(a: object.Tree, b: object.Tree) bool {
+    if (a.entries.len != b.entries.len) return false;
+    for (a.entries, b.entries) |x, y| {
+        if (x.mode != y.mode or !x.blob.eql(y.blob) or !std.mem.eql(u8, x.path, y.path)) return false;
+    }
+    return true;
 }
 
 const Meta = struct {
@@ -466,7 +535,10 @@ fn scopedTree(
     }
 
     std.sort.pdq(object.TreeEntry, entries.items, {}, object.Tree.lessThan);
-    return store.writeTree(.{ .entries = entries.items });
+    const selected: object.Tree = .{ .entries = entries.items };
+    if (treesEqual(selected, from)) return parent_tree;
+    if (treesEqual(selected, to)) return change_tree;
+    return store.writeTree(selected);
 }
 
 fn entryFor(entries: []const object.TreeEntry, path: []const u8) ?object.TreeEntry {
@@ -523,7 +595,10 @@ fn hunkTree(
     }
 
     std.sort.pdq(object.TreeEntry, entries.items, {}, object.Tree.lessThan);
-    return store.writeTree(.{ .entries = entries.items });
+    const selected: object.Tree = .{ .entries = entries.items };
+    if (treesEqual(selected, from)) return parent_tree;
+    if (treesEqual(selected, to)) return change_tree;
+    return store.writeTree(selected);
 }
 
 /// Which piece of a change to lift out: everything, whole files, or hunks
@@ -542,7 +617,15 @@ fn selectedTree(
     selection: Selection,
 ) !Oid {
     return switch (selection) {
-        .whole => change_tree,
+        .whole => same: {
+            if (parent_tree.eql(change_tree)) break :same change_tree;
+            if (store.hasPackedTree(parent_tree) and store.hasPackedTree(change_tree)) break :same change_tree;
+            const from = try store.readTree(parent_tree);
+            defer object.freeTree(store.alloc, from);
+            const to = try store.readTree(change_tree);
+            defer object.freeTree(store.alloc, to);
+            break :same if (treesEqual(from, to)) parent_tree else change_tree;
+        },
         .paths => |p| scopedTree(store, alloc, parent_tree, change_tree, p),
         .hunks => |h| hunkTree(store, alloc, parent_tree, change_tree, h),
     };
@@ -764,7 +847,7 @@ pub fn drop(
 
     const parent: ?Oid = if (idx == 0) null else chain[idx - 1];
     if (parent == null and chain.len == 1) {
-        try deleteRef(store, branch);
+        try branches.removeRef(store, branch);
         try oplog.record(store, .{
             .kind = .other,
             .branch = branch,
@@ -783,28 +866,23 @@ pub fn drop(
     return rw.finish(branch, tip, timestamp, .record);
 }
 
-fn deleteRef(store: *Store, name: []const u8) !void {
-    var buf: [256]u8 = undefined;
-    const p = try std.fmt.bufPrint(&buf, "refs/heads/{s}", .{name});
-    store.root.deleteFile(store.io, p) catch |e| switch (e) {
-        error.FileNotFound => {},
-        else => return e,
-    };
-}
-
 /// True when some other branch already reaches `tip`, which is what makes
 /// deleting the ref safe: the changes stay addressable through that branch.
 fn reachedElsewhere(store: *Store, alloc: std.mem.Allocator, name: []const u8, tip: Oid) !bool {
     var stack: std.ArrayList(Oid) = .empty;
     defer stack.deinit(alloc);
 
-    var heads = store.root.openDir(store.io, "refs/heads", .{ .iterate = true }) catch return false;
-    defer heads.close(store.io);
-    var it = heads.iterate();
-    while (try it.next(store.io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (std.mem.eql(u8, entry.name, name)) continue;
-        const other = store.readRef(entry.name) catch continue;
+    const names = branches.list(store, alloc) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer {
+        for (names) |branch| alloc.free(branch);
+        alloc.free(names);
+    }
+    for (names) |branch| {
+        if (std.mem.eql(u8, branch, name)) continue;
+        const other = store.readRef(branch) catch continue;
         try stack.append(alloc, other);
     }
 
@@ -845,7 +923,7 @@ pub fn deleteBranch(
         return Error.BranchNotMerged;
     }
 
-    try deleteRef(store, name);
+    try branches.removeRef(store, name);
     try oplog.record(store, .{
         .kind = .other,
         .branch = name,
@@ -1593,6 +1671,51 @@ test "changeOfMoment maps an id prefix and a tree back onto a change" {
     );
 }
 
+test "changeOfMoment matches a flat delta capture to directory history" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const alloc = testing.allocator;
+    const regular = try f.blob("plain");
+    const exec = try f.blob("executable");
+    const linked = try f.blob("linked");
+    var entries = [_]object.TreeEntry{
+        .{ .path = "nested/exec", .mode = .regular, .blob = exec },
+        .{ .path = "nested/link", .mode = .symlink, .blob = linked },
+        .{ .path = "plain", .mode = .regular, .blob = regular },
+    };
+    const settings: moment.Settings = .{ .enabled = true, .keyframe_interval = 5 };
+    const before = (try moment.captureFromEntries(&f.store, &entries, .poll, settings)).captured;
+    defer alloc.free(before.branch);
+    entries[0].mode = .executable;
+    const capture = (try moment.captureFromEntries(&f.store, &entries, .poll, settings)).captured;
+    defer alloc.free(capture.branch);
+    try testing.expectEqual(.delta, capture.kind);
+    try testing.expect(!f.store.has(capture.full_tree));
+
+    const child = try f.store.writeDirectory(&.{
+        .{ .name = "exec", .mode = .executable, .id = exec },
+        .{ .name = "link", .mode = .symlink, .id = linked },
+    });
+    const directory = try f.store.writeDirectory(&.{
+        .{ .name = "nested", .mode = null, .id = child },
+        .{ .name = "plain", .mode = .regular, .id = regular },
+    });
+    const exact = try f.commit(directory, &.{}, "directory");
+    try f.store.updateRef("main", exact);
+    try testing.expect(exact.eql(try changeOfMoment(&f.store, alloc, &capture.id, capture.full_tree)));
+    try testing.expectError(Error.NotAChange, changeOfMoment(&f.store, alloc, &before.id, before.full_tree));
+
+    const empty = try f.store.writeDirectory(&.{});
+    const with_empty = try f.store.writeDirectory(&.{
+        .{ .name = "empty", .mode = null, .id = empty },
+        .{ .name = "nested", .mode = null, .id = child },
+        .{ .name = "plain", .mode = .regular, .id = regular },
+    });
+    const projected = try f.commit(with_empty, &.{}, "directory with empty child");
+    try f.store.updateRef("main", projected);
+    try testing.expect(projected.eql(try changeOfMoment(&f.store, alloc, &capture.id, capture.full_tree)));
+}
+
 const only_first = "1a\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n";
 const first_and_last = "1a\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20a\n";
 
@@ -1825,6 +1948,29 @@ test "amend refuses a no-op selection, a foreign ref, and a merge in the way" {
         amendInto(&f.store, alloc, "merge-branch", merged, t0, .whole, 1),
     );
     try testing.expect((try f.store.readRef("main")).eql(c1));
+}
+
+test "split and amend detect no-op selections across tree encodings" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const alloc = testing.allocator;
+    const old_blob = try f.blob("before");
+    const new_blob = try f.blob("after");
+    const from = try f.store.writeDirectory(&.{.{ .name = "a", .mode = .regular, .id = old_blob }});
+    const to = try f.store.writeDirectory(&.{.{ .name = "a", .mode = .regular, .id = new_blob }});
+    const previous = try f.commit(from, &.{}, "before");
+    const head = try f.commit(to, &.{previous}, "after");
+    try f.store.updateRef("main", head);
+
+    try testing.expectError(Error.NothingToDo, split(&f.store, alloc, "main", head, &.{"missing"}, "", 1));
+    try testing.expectError(Error.NothingToDo, split(&f.store, alloc, "main", head, &.{"a"}, "", 1));
+
+    const flat = try (object.Tree{ .entries = &.{.{ .path = "a", .mode = .regular, .blob = new_blob }} }).encode(alloc);
+    defer alloc.free(flat);
+    const live_tree = try f.store.writeRaw(flat);
+    try testing.expect(!live_tree.eql(to));
+    try testing.expectError(Error.NothingToDo, amendInto(&f.store, alloc, "main", head, live_tree, .whole, 1));
+    try testing.expect((try f.store.readRef("main")).eql(head));
 }
 
 test "drop removes a change and leaves the descendants reachable" {

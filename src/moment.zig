@@ -386,6 +386,7 @@ fn applyDelta(
 /// Returns entries only for a keyframe.
 const Loaded = union(enum) {
     keyframe: []object.TreeEntry,
+    directory: []object.TreeEntry,
     delta: struct { base: Oid, raw: []u8 },
 };
 
@@ -405,6 +406,10 @@ fn loadRepr(store: *Store, o: Oid) !Loaded {
         return .{ .delta = .{ .base = base, .raw = raw } };
     }
     defer alloc.free(raw);
+    if (object.Directory.isEncoding(raw)) {
+        const tree = store.decodeTree(o, raw) catch return Error.MomentCorrupt;
+        return .{ .directory = @constCast(tree.entries) };
+    }
     const tree = object.Tree.decode(alloc, raw) catch return Error.MomentCorrupt;
     // Hand back a mutable slice with the same ownership contract as elsewhere.
     return .{ .keyframe = @constCast(tree.entries) };
@@ -501,6 +506,15 @@ pub fn entriesOf(store: *Store, m: Moment) ![]object.TreeEntry {
                 entries = e;
                 break;
             },
+            .directory => |e| {
+                if (chain.items.len == 0) {
+                    if (m.kind == .keyframe and m.repr.eql(m.full_tree)) return e;
+                    workspace.freeTreeEntries(alloc, e);
+                    return Error.MomentCorrupt;
+                }
+                entries = e;
+                break;
+            },
             .delta => |d| {
                 errdefer alloc.free(d.raw);
                 try chain.append(alloc, d.raw);
@@ -533,6 +547,17 @@ pub fn entriesOf(store: *Store, m: Moment) ![]object.TreeEntry {
     }
 
     return entries;
+}
+
+pub fn storeFullTree(store: *Store, m: Moment) !Oid {
+    const alloc = store.alloc;
+    const entries = try entriesOf(store, m);
+    defer workspace.freeTreeEntries(alloc, entries);
+    if (m.kind == .keyframe and m.repr.eql(m.full_tree)) return m.full_tree;
+
+    const enc = try (object.Tree{ .entries = entries }).encode(alloc);
+    defer alloc.free(enc);
+    return store.writeImportedTreeBytes(enc);
 }
 
 // --- the log ---
@@ -1078,42 +1103,43 @@ pub fn reachableObjects(store: *Store, alloc: std.mem.Allocator) ![]Oid {
     const all = try readAll(store, alloc);
     defer freeMoments(alloc, all);
 
-    var seen = std.AutoHashMap([Oid.len]u8, void).init(alloc);
+    var seen = ReachableSet.init(alloc);
     defer seen.deinit();
+    var reprs = ReachableSet.init(alloc);
+    defer reprs.deinit();
+    var directories = ReachableSet.init(alloc);
+    defer directories.deinit();
     var out: std.ArrayList(Oid) = .empty;
     errdefer out.deinit(alloc);
 
     for (all) |m| {
         var cursor = m.repr;
         while (true) {
-            if (seen.contains(cursor.bytes)) break;
-            try seen.put(cursor.bytes, {});
-            try out.append(alloc, cursor);
+            if ((try reprs.getOrPut(cursor.bytes)).found_existing) break;
+            try appendReachable(alloc, &seen, &out, cursor);
 
-            const raw = store.readRaw(cursor) catch break;
-            defer alloc.free(raw);
-            if (raw.len == 0) break;
+            const raw = try store.readRawLocal(cursor);
+            defer store.alloc.free(raw);
+            if (raw.len == 0) return Error.MomentCorrupt;
             if (raw[0] == delta_tag) {
-                var cur = Cursor{ .data = raw, .pos = 1 };
-                cursor = cur.oidv() catch break;
                 // Blobs referenced by the delta's upserts stay alive too.
-                const d = decodeDeltaBody(alloc, raw) catch break;
+                const d = try decodeDeltaBody(alloc, raw);
                 defer {
                     alloc.free(d.removed);
                     alloc.free(d.upserted);
                 }
                 for (d.upserted) |e| {
-                    if (seen.contains(e.blob.bytes)) continue;
-                    try seen.put(e.blob.bytes, {});
-                    try out.append(alloc, e.blob);
+                    try appendReachable(alloc, &seen, &out, e.blob);
                 }
+                cursor = d.base;
+            } else if (object.Directory.isEncoding(raw)) {
+                try reachableDirectory(store, alloc, &seen, &directories, &out, cursor, raw);
+                break;
             } else {
-                const tree = object.Tree.decode(alloc, raw) catch break;
+                const tree = try object.Tree.decode(alloc, raw);
                 defer object.freeTree(alloc, tree);
                 for (tree.entries) |e| {
-                    if (seen.contains(e.blob.bytes)) continue;
-                    try seen.put(e.blob.bytes, {});
-                    try out.append(alloc, e.blob);
+                    try appendReachable(alloc, &seen, &out, e.blob);
                 }
                 break;
             }
@@ -1123,9 +1149,119 @@ pub fn reachableObjects(store: *Store, alloc: std.mem.Allocator) ![]Oid {
     return out.toOwnedSlice(alloc);
 }
 
+const ReachableSet = std.AutoHashMap([Oid.len]u8, void);
+
+fn appendReachable(alloc: std.mem.Allocator, seen: *ReachableSet, out: *std.ArrayList(Oid), id: Oid) !void {
+    if (!(try seen.getOrPut(id.bytes)).found_existing) try out.append(alloc, id);
+}
+
+fn reachableDirectory(
+    store: *Store,
+    alloc: std.mem.Allocator,
+    seen: *ReachableSet,
+    directories: *ReachableSet,
+    out: *std.ArrayList(Oid),
+    root: Oid,
+    raw: []const u8,
+) !void {
+    if ((try directories.getOrPut(root.bytes)).found_existing) return;
+    if (!Oid.ofBytes(raw).eql(root)) return Error.MomentCorrupt;
+    var pending: std.ArrayList(Oid) = .empty;
+    defer pending.deinit(alloc);
+    try queueDirectoryChildren(alloc, seen, out, &pending, raw);
+    while (pending.pop()) |id| {
+        if ((try directories.getOrPut(id.bytes)).found_existing) continue;
+        const data = try store.readRawLocal(id);
+        defer store.alloc.free(data);
+        if (!Oid.ofBytes(data).eql(id)) return Error.MomentCorrupt;
+        try appendReachable(alloc, seen, out, id);
+        try queueDirectoryChildren(alloc, seen, out, &pending, data);
+    }
+}
+
+fn queueDirectoryChildren(alloc: std.mem.Allocator, seen: *ReachableSet, out: *std.ArrayList(Oid), pending: *std.ArrayList(Oid), raw: []const u8) !void {
+    var entries = try object.Directory.Iterator.init(raw);
+    while (try entries.next()) |entry| {
+        if (entry.mode == null) {
+            if (entry.id.isZero()) return Error.MomentCorrupt;
+            try pending.append(alloc, entry.id);
+        } else {
+            try appendReachable(alloc, seen, out, entry.id);
+        }
+    }
+}
+
 // --- tests ---
 
 const testing = std.testing;
+
+test "directory moment keyframes anchor deltas and keep descendant objects through GC" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    const left = try store.writeFileContent("left");
+    const middle = try store.writeFileContent("middle");
+    const right = try store.writeFileContent("right");
+    const child = try store.writeDirectory(&.{
+        .{ .name = "left", .mode = .regular, .id = left },
+        .{ .name = "middle", .mode = .regular, .id = middle },
+        .{ .name = "right", .mode = .regular, .id = right },
+    });
+    const tree = try store.writeDirectory(&.{.{ .name = "dir", .mode = null, .id = child }});
+    const ms = nowMillis(io);
+    const keyframe: Moment = .{
+        .id = computeId("main", tree, ms),
+        .ms = ms,
+        .full_tree = tree,
+        .repr = tree,
+        .kind = .keyframe,
+        .cause = .poll,
+        .branch = "main",
+    };
+    const line = try formatLine(alloc, keyframe);
+    defer alloc.free(line);
+    try store.root.createDirPath(io, "moments");
+    try applog.append(&store, log_path, line);
+
+    const modified: []const object.TreeEntry = &.{
+        .{ .path = "dir/left", .mode = .executable, .blob = left },
+        .{ .path = "dir/middle", .mode = .regular, .blob = middle },
+        .{ .path = "dir/right", .mode = .regular, .blob = right },
+    };
+    const delta = (try captureFromEntries(&store, modified, .poll, .{})).captured;
+    defer alloc.free(delta.branch);
+    try testing.expectEqual(.delta, delta.kind);
+    const recovered = try entriesOf(&store, delta);
+    defer workspace.freeTreeEntries(alloc, recovered);
+    try testing.expectEqual(.executable, recovered[0].mode);
+
+    const gc = @import("gc.zig");
+    const orphan = try store.writeRaw("first orphan");
+    _ = try gc.collect(&store, alloc, false);
+    try testing.expect(!store.has(orphan));
+    try testing.expect(store.has(child));
+    try testing.expect(store.has(left));
+    try testing.expect(store.has(middle));
+    try testing.expect(store.has(right));
+    const content = try store.readFileContent(right);
+    defer alloc.free(content);
+    try testing.expectEqualStrings("right", content);
+
+    const protected = try store.writeRaw("second orphan");
+    const keyframe_bytes = try store.readRawLocal(tree);
+    defer alloc.free(keyframe_bytes);
+    try store.deleteRaw(tree);
+    try testing.expectError(Store.Error.ObjectNotFound, gc.collect(&store, alloc, false));
+    try testing.expect(store.has(protected));
+    _ = try store.writeRaw(keyframe_bytes);
+    try store.deleteRaw(child);
+    try testing.expectError(Store.Error.ObjectNotFound, gc.collect(&store, alloc, false));
+    try testing.expect(store.has(protected));
+}
 
 fn testSettings() Settings {
     return .{ .enabled = true, .keyframe_interval = 5 };

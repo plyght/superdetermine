@@ -4,6 +4,7 @@ const apricot = @import("apricot");
 const config = @import("config.zig");
 const proc = @import("proc.zig");
 const net = @import("net.zig");
+const native_pack = @import("native_pack.zig");
 const object = @import("object.zig");
 const oid = @import("oid.zig");
 const store = @import("store.zig");
@@ -185,7 +186,7 @@ fn savedProjection(
     errdefer entries.deinit(allocator);
     var next: usize = 0;
     for (saved) |entry| {
-        if (entry.mode == .sealed) continue;
+        if (entry.mode == .sealed or entry.mode == .gitlink) continue;
         while (next < captured.len and std.mem.lessThan(u8, captured[next].path, entry.path)) next += 1;
         const content = if (next < captured.len and
             std.mem.eql(u8, captured[next].path, entry.path) and
@@ -421,7 +422,7 @@ fn restoreMissingLinks(repo: *Store, directory: std.Io.Dir, tip: Oid) !void {
     const tree = try repo.readTree(change.tree);
     defer object.freeTree(allocator, tree);
     for (tree.entries) |entry| {
-        if (entry.mode != .symlink) continue;
+        if (entry.mode != .symlink and entry.mode != .gitlink) continue;
         var path = std.mem.splitScalar(u8, entry.path, '/');
         const first = path.peek() orelse return error.InvalidPath;
         if (std.mem.eql(u8, first, ".sdt") or std.mem.eql(u8, first, ".git")) return error.InvalidPath;
@@ -434,6 +435,10 @@ fn restoreMissingLinks(repo: *Store, directory: std.Io.Dir, tip: Oid) !void {
                 if (parent.statFile(io, component, .{ .follow_symlinks = false })) |_| break else |err| switch (err) {
                     error.FileNotFound => {},
                     else => return err,
+                }
+                if (entry.mode == .gitlink) {
+                    try parent.createDir(io, component, .default_dir);
+                    break;
                 }
                 const target = try repo.readFileContent(entry.blob);
                 defer allocator.free(target);
@@ -641,17 +646,34 @@ fn archiveFile(archive: apricot.sdt_adapter.Archive, path: []const u8) ?[]const 
     return if (entry.kind == .file) entry.data else null;
 }
 
-fn archiveObject(archive: apricot.sdt_adapter.Archive, o: Oid) ?[]const u8 {
+fn archivePacks(allocator: std.mem.Allocator, archive: apricot.sdt_adapter.Archive) ![]native_pack.BytesIndex {
+    const prefix = store.dir_name ++ "/" ++ native_pack.dir_name ++ "/";
+    var packs: std.ArrayList(native_pack.BytesIndex) = .empty;
+    errdefer packs.deinit(allocator);
+    for (archive.entries) |entry| {
+        if (entry.kind != .file or !std.mem.startsWith(u8, entry.path, prefix)) continue;
+        if (!native_pack.isPackName(entry.path[prefix.len..])) continue;
+        try packs.append(allocator, try native_pack.BytesIndex.init(entry.data));
+    }
+    return packs.toOwnedSlice(allocator);
+}
+
+fn archiveObject(archive: apricot.sdt_adapter.Archive, packs: []const native_pack.BytesIndex, o: Oid) ?[]const u8 {
     var hex_buf: [Oid.len * 2]u8 = undefined;
     const hex = o.toHex(&hex_buf);
     var path_buf: [store.dir_name.len + "/objects//".len + Oid.len * 2]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, store.dir_name ++ "/objects/{s}/{s}", .{ hex[0..2], hex[2..] }) catch unreachable;
-    return archiveFile(archive, path);
+    if (archiveFile(archive, path)) |loose| return loose;
+    for (packs) |pack| {
+        if (pack.lookup(o)) |stored| return stored;
+    }
+    return null;
 }
 
 const ArchiveSource = struct {
     alloc: std.mem.Allocator,
     archive: apricot.sdt_adapter.Archive,
+    packs: []const native_pack.BytesIndex,
     destination: *Store,
 
     fn refData(self: ArchiveSource, branch: []const u8) !?[]const u8 {
@@ -664,15 +686,24 @@ const ArchiveSource = struct {
         return Store.parseRef((try self.refData(branch)) orelse return Store.Error.RefNotFound);
     }
 
+    pub fn readStored(self: ArchiveSource, o: Oid) ![]const u8 {
+        return archiveObject(self.archive, self.packs, o) orelse Store.Error.ObjectNotFound;
+    }
+
     pub fn readRaw(self: ArchiveSource, o: Oid) ![]u8 {
-        return self.destination.decodeStoredRaw(archiveObject(self.archive, o) orelse return Store.Error.ObjectNotFound);
+        const raw = try self.destination.decodeStoredRawWith(try self.readStored(o), self);
+        errdefer self.alloc.free(raw);
+        if (!Oid.ofBytes(raw).eql(o)) return Store.Error.ObjectIdMismatch;
+        return raw;
     }
 };
 
 fn importCarrierSnapshot(allocator: std.mem.Allocator, fetched: Fetched, branch: []const u8, destination: *Store) !Oid {
     const archive = try decodeSdtArchive(allocator, fetched);
     defer archive.deinit(allocator);
-    const source = ArchiveSource{ .alloc = destination.alloc, .archive = archive, .destination = destination };
+    const packs = try archivePacks(allocator, archive);
+    defer allocator.free(packs);
+    const source = ArchiveSource{ .alloc = destination.alloc, .archive = archive, .packs = packs, .destination = destination };
     const head = archiveFile(archive, store.dir_name ++ "/HEAD") orelse return Store.Error.RefNotFound;
     const head_branch = try Store.parseHeadBranch(head);
     const native_branch = if ((source.refData(branch) catch null) != null) branch else head_branch;
@@ -703,14 +734,20 @@ fn selectObjects(allocator: std.mem.Allocator, fetched: Fetched, into: ?*Store, 
     const archive = try decodeSdtArchive(allocator, fetched);
     defer archive.deinit(allocator);
 
+    const packs = try archivePacks(allocator, archive);
+    defer allocator.free(packs);
     var out: Filled = .{};
     for (ids, 0..) |o, i| {
-        const object_data = archiveObject(archive, o);
+        const object_data = archiveObject(archive, packs, o);
         if (held) |h| h[i] = object_data != null;
         const stored = object_data orelse continue;
         const dst = into orelse continue;
         if (dst.has(o)) continue;
-        out.bytes += try dst.importStoredRaw(stored);
+        const source = ArchiveSource{ .alloc = dst.alloc, .archive = archive, .packs = packs, .destination = dst };
+        const raw = try dst.decodeStoredRawWith(stored, source);
+        defer dst.alloc.free(raw);
+        try dst.writeRawMatching(o, raw);
+        out.bytes += raw.len;
         out.objects += 1;
     }
     return out;
@@ -721,6 +758,7 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "carrier object selection reports held ids and imports packed bytes" {
     const workspace = @import("workspace.zig");
+    const native_object = @import("object.zig");
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var src_dir = std.testing.tmpDir(.{});
@@ -737,7 +775,34 @@ test "carrier object selection reports held ids and imports packed bytes" {
     try std.testing.expectEqual(@as(usize, 0), entries.len);
 
     const data = repeat("compressible object\n", 512);
+    try src.beginImportPack();
     const id = try src.writeRaw(data);
+    const historical_blob = try src.writeFileContent(data);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const historical_entries = try arena.allocator().alloc(native_object.TreeEntry, 6000);
+    for (historical_entries, 0..) |*entry, i| entry.* = .{
+        .mode = .regular,
+        .path = try std.fmt.allocPrint(arena.allocator(), "old-{d:0>4}.txt", .{i}),
+        .blob = historical_blob,
+    };
+    const historical_tree = try src.writeImportedTree(.{ .entries = historical_entries });
+    try src.finishImportPack();
+    var physical: std.ArrayList(Oid) = .empty;
+    defer physical.deinit(alloc);
+    const expected_tree = try src.readRawLocalWithStorage(historical_tree, &physical);
+    defer alloc.free(expected_tree);
+    try std.testing.expect(physical.items.len > 1);
+    const historical_change = try src.writeChange(.{
+        .tree = historical_tree,
+        .parents = &.{},
+        .change_id = @splat(1),
+        .timestamp = 1,
+        .tz_offset_min = 0,
+        .author = "Author",
+        .message = "historical tree",
+    });
+    try src.updateRef("main", historical_change);
     try src_dir.dir.writeFile(io, .{ .sub_path = "tracked.txt", .data = data });
     const parent = try workspace.snapshot(&src, src_dir.dir, "Author <a@b>", "fixture", 1);
     try src_dir.dir.writeFile(io, .{ .sub_path = "second.txt", .data = "second" });
@@ -756,13 +821,13 @@ test "carrier object selection reports held ids and imports packed bytes" {
     mismatched.carrier_root.bytes[0] ^= 1;
     try std.testing.expectError(error.RootMismatch, decodeSdtCarrier(alloc, mismatched));
 
-    const ids = [_]Oid{ id, Oid.zero(), id };
+    const ids = [_]Oid{ id, Oid.zero(), historical_tree, id };
     var held: [ids.len]bool = undefined;
     _ = try selectObjects(alloc, fetched, null, &ids, &held);
-    try std.testing.expectEqualSlices(bool, &.{ true, false, true }, &held);
+    try std.testing.expectEqualSlices(bool, &.{ true, false, true, true }, &held);
     const filled = try selectObjects(alloc, fetched, &dst, &ids, null);
-    try std.testing.expectEqual(@as(usize, 1), filled.objects);
-    try std.testing.expectEqual(@as(u64, data.len), filled.bytes);
+    try std.testing.expectEqual(@as(usize, 2), filled.objects);
+    try std.testing.expectEqual(@as(u64, data.len + expected_tree.len), filled.bytes);
     const raw = try dst.readRawLocal(id);
     defer alloc.free(raw);
     try std.testing.expectEqualStrings(data, raw);
@@ -770,7 +835,10 @@ test "carrier object selection reports held ids and imports packed bytes" {
     try std.testing.expect(tip.eql(try importCarrierSnapshot(alloc, fetched, "missing-branch", &dst)));
     try std.testing.expect(!dst.refExists("main"));
     try std.testing.expect(dst.has(parent));
-    const native_object = @import("object.zig");
+    try std.testing.expect(dst.has(historical_change));
+    const imported_tree = try dst.readRawLocal(historical_tree);
+    defer alloc.free(imported_tree);
+    try std.testing.expectEqualSlices(u8, expected_tree, imported_tree);
     const change = try dst.readChange(tip);
     defer native_object.freeChange(alloc, change);
     const tree = try dst.readTree(change.tree);

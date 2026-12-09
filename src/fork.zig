@@ -123,7 +123,10 @@ pub fn newBranchAt(
     const entries = try moment.entriesOf(store, m);
     defer workspace.freeTreeEntries(alloc, entries);
 
-    const tree_oid = try store.writeTree(.{ .entries = entries });
+    const tree_oid = if (m.kind == .keyframe and m.repr.eql(m.full_tree))
+        m.full_tree
+    else
+        try store.writeTree(.{ .entries = entries });
     // `entriesOf` already proved the reconstruction hashes to `full_tree`, so a
     // mismatch here would mean the tree encoding disagreed with itself.
     std.debug.assert(tree_oid.eql(m.full_tree));
@@ -327,6 +330,34 @@ test "newBranchAt creates a branch and refuses to clobber one" {
         Error.BranchExists,
         newBranchAt(&f.store, "attempt-b", m, "Nico <n@x>", 1_700_000_001),
     );
+}
+
+test "fork from a directory change keeps its canonical tree" {
+    const alloc = testing.allocator;
+    var f = try fixture(alloc);
+    defer f.deinit(alloc);
+    const blob = try f.store.writeFileContent("original content");
+    const subtree = try f.store.writeDirectory(&.{.{ .name = "file", .mode = .executable, .id = blob }});
+    const tree = try f.store.writeDirectory(&.{.{ .name = "nested", .mode = null, .id = subtree }});
+    const state: moment.Moment = .{
+        .id = @splat(0),
+        .ms = 0,
+        .full_tree = tree,
+        .repr = tree,
+        .kind = .keyframe,
+        .cause = .save,
+        .branch = "main",
+    };
+    const change_id = try newBranchAt(&f.store, "attempt", state, "Tester <test@example.com>", 1_700_000_000);
+    const change = try f.store.readChange(change_id);
+    defer object.freeChange(alloc, change);
+    try testing.expect(change.tree.eql(tree));
+    const entries = try moment.entriesOf(&f.store, state);
+    defer workspace.freeTreeEntries(alloc, entries);
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expectEqualStrings("nested/file", entries[0].path);
+    try testing.expectEqual(object.Mode.executable, entries[0].mode);
+    try testing.expect(entries[0].blob.eql(blob));
 }
 
 test "a fork of a born branch parents on its tip" {

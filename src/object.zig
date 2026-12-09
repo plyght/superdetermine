@@ -15,6 +15,7 @@ const Oid = oid.Oid;
 pub const Kind = enum(u8) {
     blob = 'B',
     tree = 'T',
+    directory = 'R',
     change = 'C',
 };
 
@@ -24,6 +25,7 @@ pub const Mode = enum(u32) {
     regular = 0o100644,
     executable = 0o100755,
     symlink = 0o120000,
+    gitlink = 0o160000,
     sealed = 0o100600,
     _,
 };
@@ -120,6 +122,240 @@ pub const Tree = struct {
 pub fn freeTree(alloc: std.mem.Allocator, tree: Tree) void {
     for (tree.entries) |e| alloc.free(e.path);
     alloc.free(tree.entries);
+}
+
+pub const Directory = struct {
+    const directory_mode = 0o040000;
+    const entry_header_len = @sizeOf(u32) + Oid.len + @sizeOf(u16);
+
+    pub const Entry = struct {
+        name: []const u8,
+        mode: ?Mode,
+        id: Oid,
+
+        pub fn lessThan(_: void, a: Entry, b: Entry) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    };
+
+    pub fn isEncoding(data: []const u8) bool {
+        return data.len != 0 and data[0] == @backingInt(Kind.directory);
+    }
+
+    const BuildFrame = struct {
+        prefix: []const u8,
+        entries: std.ArrayList(Entry) = .empty,
+
+        fn finish(self: BuildFrame, emit: anytype) !Oid {
+            std.mem.sort(Entry, self.entries.items, {}, Entry.lessThan);
+            return emit.writeDirectory(self.entries.items);
+        }
+    };
+
+    pub fn build(alloc: std.mem.Allocator, tree: Tree, emit: anytype) !Oid {
+        var frames: std.ArrayList(BuildFrame) = .empty;
+        defer {
+            for (frames.items) |*frame| frame.entries.deinit(alloc);
+            frames.deinit(alloc);
+        }
+        try frames.append(alloc, .{ .prefix = "" });
+        var previous: ?[]const u8 = null;
+        for (tree.entries) |file| {
+            if (file.path.len > std.math.maxInt(u16)) return error.InvalidDirectoryName;
+            if (previous) |p| if (!std.mem.lessThan(u8, p, file.path)) return error.UnorderedDirectory;
+            previous = file.path;
+            while (!std.mem.startsWith(u8, file.path, frames.items[frames.items.len - 1].prefix)) {
+                try finishChild(alloc, &frames, emit);
+            }
+            var start = frames.items[frames.items.len - 1].prefix.len;
+            while (std.mem.indexOfScalarPos(u8, file.path, start, '/')) |slash| {
+                try validateName(null, file.path[start..slash]);
+                start = slash + 1;
+                try frames.append(alloc, .{ .prefix = file.path[0..start] });
+            }
+            try frames.items[frames.items.len - 1].entries.append(alloc, .{ .name = file.path[start..], .mode = file.mode, .id = file.blob });
+        }
+        while (frames.items.len > 1) try finishChild(alloc, &frames, emit);
+        return frames.items[0].finish(emit);
+    }
+
+    fn finishChild(alloc: std.mem.Allocator, frames: *std.ArrayList(BuildFrame), emit: anytype) !void {
+        var child = frames.pop().?;
+        defer child.entries.deinit(alloc);
+        const parent = &frames.items[frames.items.len - 1];
+        try parent.entries.append(alloc, .{
+            .name = child.prefix[parent.prefix.len .. child.prefix.len - 1],
+            .mode = null,
+            .id = try child.finish(emit),
+        });
+    }
+
+    pub fn treeOid(alloc: std.mem.Allocator, tree: Tree) !Oid {
+        const Hasher = struct {
+            alloc: std.mem.Allocator,
+
+            fn writeDirectory(self: @This(), entries: []const Entry) !Oid {
+                const bytes = try encode(self.alloc, entries);
+                defer self.alloc.free(bytes);
+                return Oid.ofBytes(bytes);
+            }
+        };
+        return build(alloc, tree, Hasher{ .alloc = alloc });
+    }
+
+    pub fn encode(alloc: std.mem.Allocator, entries: []const Entry) ![]u8 {
+        var w = Writer.init(alloc);
+        errdefer w.deinit();
+        try w.byte(@backingInt(Kind.directory));
+        try w.putU32(std.math.cast(u32, entries.len) orelse return error.TooManyEntries);
+        var previous: ?[]const u8 = null;
+        for (entries) |entry| {
+            try validateName(previous, entry.name);
+            const mode = if (entry.mode) |mode| @backingInt(mode) else directory_mode;
+            if (entry.mode != null and mode == directory_mode) return error.InvalidDirectoryMode;
+            try w.putU32(mode);
+            try w.oid(entry.id);
+            try w.putU16(std.math.cast(u16, entry.name.len) orelse return error.InvalidDirectoryName);
+            try w.bytes(entry.name);
+            previous = entry.name;
+        }
+        return w.finish();
+    }
+
+    pub const Iterator = struct {
+        reader: Reader,
+        remaining: u32,
+        previous: ?[]const u8 = null,
+
+        pub fn init(data: []const u8) !Iterator {
+            var reader = Reader.init(data);
+            try reader.expectTag(.directory);
+            const count = try reader.takeU32();
+            if (count > (data.len - reader.pos) / (entry_header_len + 1)) return error.Truncated;
+            return .{ .reader = reader, .remaining = count };
+        }
+
+        pub fn next(self: *Iterator) !?Entry {
+            if (self.remaining == 0) {
+                if (self.reader.pos != self.reader.data.len) return error.TrailingDirectoryData;
+                return null;
+            }
+            const mode = try self.reader.takeU32();
+            const id = try self.reader.oid();
+            const len = try self.reader.takeU16();
+            const name = try self.reader.slice(len);
+            try validateName(self.previous, name);
+            self.previous = name;
+            self.remaining -= 1;
+            return .{
+                .name = name,
+                .mode = if (mode == directory_mode) null else @fromBackingInt(mode),
+                .id = id,
+            };
+        }
+    };
+
+    pub fn flatten(alloc: std.mem.Allocator, root: []const u8, loader: anytype) !Tree {
+        const Frame = struct {
+            iterator: Iterator,
+            data: ?[]const u8,
+            prefix_len: usize,
+        };
+        var frames: std.ArrayList(Frame) = .empty;
+        defer {
+            for (frames.items) |frame| if (frame.data) |data| alloc.free(data);
+            frames.deinit(alloc);
+        }
+        var prefix: std.ArrayList(u8) = .empty;
+        defer prefix.deinit(alloc);
+        var entries: std.ArrayList(TreeEntry) = .empty;
+        errdefer {
+            for (entries.items) |entry| alloc.free(entry.path);
+            entries.deinit(alloc);
+        }
+        try frames.append(alloc, .{ .iterator = try Iterator.init(root), .data = null, .prefix_len = 0 });
+        while (frames.items.len != 0) {
+            const frame = &frames.items[frames.items.len - 1];
+            const entry = (try frame.iterator.next()) orelse {
+                const finished = frames.pop().?;
+                if (finished.data) |data| alloc.free(data);
+                continue;
+            };
+            prefix.shrinkRetainingCapacity(frame.prefix_len);
+            if (entry.name.len > std.math.maxInt(u16) - prefix.items.len) return error.InvalidDirectoryName;
+            try prefix.appendSlice(alloc, entry.name);
+            if (entry.mode) |mode| {
+                const path = try alloc.dupe(u8, prefix.items);
+                errdefer alloc.free(path);
+                try entries.append(alloc, .{ .mode = mode, .path = path, .blob = entry.id });
+                continue;
+            }
+            if (prefix.items.len == std.math.maxInt(u16)) return error.InvalidDirectoryName;
+            try prefix.append(alloc, '/');
+            const data = try loader.readDirectory(entry.id);
+            errdefer alloc.free(data);
+            if (!Oid.ofBytes(data).eql(entry.id)) return error.InvalidDirectoryReference;
+            try frames.append(alloc, .{
+                .iterator = try Iterator.init(data),
+                .data = data,
+                .prefix_len = prefix.items.len,
+            });
+        }
+        if (!std.sort.isSorted(TreeEntry, entries.items, {}, Tree.lessThan)) {
+            std.mem.sort(TreeEntry, entries.items, {}, Tree.lessThan);
+        }
+        return .{ .entries = try entries.toOwnedSlice(alloc) };
+    }
+
+    fn validateName(previous: ?[]const u8, name: []const u8) !void {
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
+            std.mem.indexOfAny(u8, name, "/\x00") != null) return error.InvalidDirectoryName;
+        if (previous) |prior| {
+            if (!std.mem.lessThan(u8, prior, name)) return error.UnorderedDirectory;
+        }
+    }
+};
+
+test "native directory records canonically encode file and child edges" {
+    const t = std.testing;
+    const entries: []const Directory.Entry = &.{
+        .{ .name = "assets", .mode = null, .id = Oid.ofBytes("nested directory") },
+        .{ .name = "external", .mode = .gitlink, .id = Oid.ofBytes("linked commit") },
+    };
+    const encoded = try Directory.encode(t.allocator, entries);
+    defer t.allocator.free(encoded);
+    try t.expect(Directory.isEncoding(encoded));
+    var entries_iter = try Directory.Iterator.init(encoded);
+    for (entries) |expected| {
+        const actual = (try entries_iter.next()).?;
+        try t.expectEqualStrings(expected.name, actual.name);
+        try t.expectEqual(expected.mode, actual.mode);
+        try t.expect(actual.id.eql(expected.id));
+    }
+    try t.expectEqual(@as(?Directory.Entry, null), try entries_iter.next());
+    try t.expectError(error.UnorderedDirectory, Directory.encode(t.allocator, &.{ entries[1], entries[0] }));
+    try t.expectError(error.InvalidDirectoryName, Directory.encode(t.allocator, &.{.{ .name = "../outside", .mode = .regular, .id = Oid.zero() }}));
+    var truncated = try Directory.Iterator.init(encoded[0 .. encoded.len - 1]);
+    _ = try truncated.next();
+    try t.expectError(error.Truncated, truncated.next());
+}
+
+test "flat paths hash to the same canonical nested directory records" {
+    const t = std.testing;
+    const a = Oid.ofBytes("submodule");
+    const b = Oid.ofBytes("symlink");
+    const child = try Directory.encode(t.allocator, &.{.{ .name = "leaf", .mode = .symlink, .id = b }});
+    defer t.allocator.free(child);
+    const root = try Directory.encode(t.allocator, &.{
+        .{ .name = "nested", .mode = null, .id = Oid.ofBytes(child) },
+        .{ .name = "nested-before", .mode = .gitlink, .id = a },
+    });
+    defer t.allocator.free(root);
+    const entries: []const TreeEntry = &.{
+        .{ .path = "nested-before", .mode = .gitlink, .blob = a },
+        .{ .path = "nested/leaf", .mode = .symlink, .blob = b },
+    };
+    try t.expect(Oid.ofBytes(root).eql(try Directory.treeOid(t.allocator, .{ .entries = entries })));
 }
 
 pub const Change = struct {

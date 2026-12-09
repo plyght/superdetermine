@@ -529,7 +529,11 @@ fn reconcileEntries(
     while (changes.next()) |change| {
         changed += 1;
         if (change.kind == .deleted) {
-            dest.deleteFile(io, change.entry.path) catch {};
+            if (change.entry.mode == .gitlink) {
+                dest.deleteDir(io, change.entry.path) catch {};
+            } else {
+                dest.deleteFile(io, change.entry.path) catch {};
+            }
         } else {
             write_needed = true;
         }
@@ -543,6 +547,10 @@ fn reconcileEntries(
     while (changes.next()) |change| {
         if (change.kind == .deleted) continue;
         const entry = change.entry;
+        if (entry.mode == .gitlink) {
+            try workspace.checkoutGitlink(io, dest, entry.path);
+            continue;
+        }
         const parent = std.fs.path.dirnamePosix(entry.path);
         if (parent) |dir| {
             if (last_dir == null or !std.mem.eql(u8, last_dir.?, dir)) {

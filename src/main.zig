@@ -724,6 +724,7 @@ pub fn main(init: std.process.Init) !void {
             reportUnavailable(init.io);
             std.process.exit(lazy.exit_code);
         },
+        error.CloneFailed, error.SwitchFailed => std.process.exit(1),
         else => return e,
     };
 }
@@ -3051,12 +3052,12 @@ fn doSave(io: std.Io, alloc: std.mem.Allocator, s: *Store, message: []const u8) 
     defer work.close(io);
     // Capture what changed BEFORE the snapshot (afterwards the tree is clean), so
     // passive attribution can match each file against agent session logs.
-    const changed = workspace.status(s, work, alloc) catch null;
+    var changed: ?[]workspace.StatusEntry = null;
     defer if (changed) |c| {
-        for (c) |e| alloc.free(e.path);
-        alloc.free(c);
+        for (c) |e| s.alloc.free(e.path);
+        s.alloc.free(c);
     };
-    const change = try workspace.snapshot(s, work, author, message, nowSeconds(io));
+    const change = try workspace.snapshotWithStatus(s, work, author, message, nowSeconds(io), &changed);
     try oplog.record(s, .{ .kind = .snapshot, .branch = branch, .prev = prev, .new = change, .timestamp = nowSeconds(io) });
     attribution.autoAttribute(s, work, change, changed orelse &.{});
     maybeSyncGit(io, alloc, s);
@@ -3304,29 +3305,31 @@ fn markedTrackedPaths(io: std.Io, alloc: std.mem.Allocator, s: *Store, work: std
     // Every tracked file is looked at, but a file whose bytes have not changed
     // since a scan that found no markers is never read again: the stat cache
     // names the blob it holds, and the clean-blob set answers for that blob.
-    var disk_index: ?index.Index = null;
-    defer if (disk_index) |*cache| cache.deinit();
-    const stat_cache: *const index.Index = if (snapshot.index) |*cache| cache else load: {
-        disk_index = index.Index.load(s, alloc) catch index.Index.empty(alloc);
-        break :load &disk_index.?;
-    };
+    const observed: ?*const index.Index = if (snapshot.index) |*cache| cache else null;
     var clean = merge.CleanBlobs.load(s, alloc);
     defer clean.deinit();
     defer clean.save(s);
 
     for (tree.entries) |e| {
         if (e.mode == .symlink) continue;
+        if (observed) |cache| {
+            if (cache.observed(e.path)) |entry| {
+                if (entry.size > conflict_scan_limit or clean.keepKnownClean(entry.blob)) continue;
+            }
+        }
         const st = work.statFile(io, e.path, .{}) catch continue;
         if (st.size > conflict_scan_limit) continue;
-        const cached = stat_cache.lookup(e.path, st);
+        const cached = if (observed) |cache| cache.lookup(e.path, st) else null;
         if (cached) |blob| {
             if (clean.keepKnownClean(blob)) continue;
         }
         const data = readWorkFile(io, work, e.path, alloc) catch continue;
         defer alloc.free(data);
-        if (isBinary(data)) continue;
-        if (!merge.hasConflictMarkers(data)) {
-            if (cached) |blob| clean.markClean(blob);
+        if (isBinary(data) or !merge.hasConflictMarkers(data)) {
+            if (cached) |blob| {
+                const checked = s.hashFileContent(data) catch continue;
+                if (checked.eql(blob)) clean.markClean(blob);
+            }
             continue;
         }
         try out.append(alloc, try alloc.dupe(u8, e.path));
@@ -3819,24 +3822,26 @@ fn cmdLog(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []const
         if (json) try w.writeAll("[]\n") else try w.writeAll("no changes yet\n");
         return;
     };
+    var records = try provenance.Index.load(&s, alloc);
+    defer records.deinit(alloc);
     if (json) try w.writeByte('[');
     var first_change = true;
     var first = true;
     while (!cur.isZero()) {
         const change = try s.readChange(cur);
         defer object.freeChange(alloc, change);
+        const entry = try records.get(alloc, cur);
+        defer if (entry) |p| provenance.freeEntry(alloc, p);
         var buf: [Oid.len * 2]u8 = undefined;
-        var hex: [Oid.len * 2]u8 = undefined;
-        _ = cur.toHex(&hex);
         if (json) {
+            var hex: [Oid.len * 2]u8 = undefined;
             if (!first) try w.writeByte(',');
             first = false;
-            try w.print("{{\"id\":\"{s}\",\"author\":", .{hex});
+            try w.print("{{\"id\":\"{s}\",\"author\":", .{cur.toHex(&hex)});
             try writeJsonString(w, change.author);
             try w.print(",\"timestamp\":{d},\"message\":", .{change.timestamp});
             try writeJsonString(w, change.message);
-            if (try provenance.get(&s, alloc, cur)) |p| {
-                defer provenance.freeEntry(alloc, p);
+            if (entry) |p| {
                 try w.writeAll(",\"agent\":");
                 try writeJsonString(w, p.agent);
                 try w.writeAll(",\"prompt\":");
@@ -3855,8 +3860,7 @@ fn cmdLog(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []const
                 ui.on(.bold),   msg,                 ui.off(),
             });
             try w.print("  {s}{s}{s}\n", .{ ui.on(.dim), change.author, ui.off() });
-            if (try provenance.get(&s, alloc, cur)) |p| {
-                defer provenance.freeEntry(alloc, p);
+            if (entry) |p| {
                 if (p.agent.len != 0) {
                     try w.print("  {s}{s} agent: {s}{s}\n", .{ ui.on(.magenta), ui.arrow, p.agent, ui.off() });
                 }
@@ -4066,19 +4070,39 @@ fn cmdSwitch(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []co
         try w.writeAll("usage: sdt switch <branch-name>\n");
         return;
     }
+    if (ui.isTty()) {
+        try w.writeAll("checking the working tree before switching\n");
+        try w.flush();
+    }
     var s = (try openRepo(io, alloc, w)) orelse return;
     defer s.deinit();
-    captureBefore(io, alloc, &s);
-
-    // Never lose work: auto-save the current tree before moving.
-    try autoSaveIfDirty(io, alloc, w, &s, "switch");
-
     var work = try openWork(io);
     defer work.close(io);
+    resolveOps(alloc, &s);
+
+    // Never lose work: auto-save the current tree before moving.
+    const dirty = dirty: {
+        var changed = false;
+        const entries = try workspace.captureEntriesWithDirty(&s, work, &changed);
+        defer workspace.freeTreeEntries(alloc, entries);
+        const saved_moment = moment.captureFromEntries(&s, entries, .command, momentSettings(&s, alloc)) catch break :dirty changed;
+        if (saved_moment == .captured) alloc.free(saved_moment.captured.branch);
+        break :dirty changed;
+    };
+    if (dirty) {
+        _ = try doSave(io, alloc, &s, "wip (auto-saved before switch)");
+        try w.writeAll("auto-saved your work first\n");
+    }
+
+    if (ui.isTty()) {
+        try w.print("checking out {s}\n", .{rest[0]});
+        try w.flush();
+    }
     branches.switchTo(&s, work, rest[0]) catch |e| {
         if (e == error.ContentUnavailable) return e;
-        try w.print("could not switch to {s}: {s}\n", .{ rest[0], @errorName(e) });
-        return;
+        const detail = if (e == error.CheckoutPathCollision) "the branch contains paths that differ only by case on this filesystem" else @errorName(e);
+        try w.print("could not switch to {s}: {s}\n", .{ rest[0], detail });
+        return error.SwitchFailed;
     };
     followGitHead(io, alloc, &s, rest[0]);
     try w.print("switched to {s}\n", .{rest[0]});
@@ -5986,7 +6010,7 @@ fn exitFor(code: i32) u8 {
     return @intCast(bits & 0xff);
 }
 
-fn momentIndex(all: []const moment.Moment, r: revspec.Resolved) ?usize {
+fn momentIndex(s: *Store, all: []const moment.Moment, r: revspec.Resolved) !?usize {
     const target = switch (r.target) {
         .live => return if (all.len == 0) null else all.len - 1,
         .at => |m| m,
@@ -5997,7 +6021,47 @@ fn momentIndex(all: []const moment.Moment, r: revspec.Resolved) ?usize {
     for (all, 0..) |m, i| {
         if (m.full_tree.eql(target.full_tree)) return i;
     }
+    if (target.kind != .keyframe or !target.repr.eql(target.full_tree)) return null;
+    const raw = s.readRawLocal(target.full_tree) catch |err| switch (err) {
+        Store.Error.ObjectNotFound => return null,
+        else => return err,
+    };
+    defer s.alloc.free(raw);
+    if (!object.Directory.isEncoding(raw)) return null;
+    const tree = try s.decodeTree(target.full_tree, raw);
+    defer object.freeTree(s.alloc, tree);
+    const encoded = try tree.encode(s.alloc);
+    defer s.alloc.free(encoded);
+    const flat = Oid.ofBytes(encoded);
+    for (all, 0..) |m, i| {
+        if (m.full_tree.eql(flat)) return i;
+    }
     return null;
+}
+
+test "probe range finds the flat capture of a directory revision" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(std.testing.io, alloc, tmp.dir);
+    defer s.deinit();
+    const blob = try s.writeFileContent("active");
+    const entries: []const object.TreeEntry = &.{.{ .mode = .executable, .path = "dir/file", .blob = blob }};
+    const capture = (try moment.captureFromEntries(&s, entries, .poll, .{ .enabled = true })).captured;
+    defer alloc.free(capture.branch);
+    const child = try s.writeDirectory(&.{.{ .name = "file", .mode = .executable, .id = blob }});
+    const directory = try s.writeDirectory(&.{.{ .name = "dir", .mode = null, .id = child }});
+    const target: revspec.Resolved = .{ .target = .{ .at = .{
+        .id = @splat(1),
+        .ms = capture.ms,
+        .full_tree = directory,
+        .repr = directory,
+        .kind = .keyframe,
+        .cause = .save,
+        .branch = "main",
+    } } };
+    try std.testing.expect(!directory.eql(capture.full_tree));
+    try std.testing.expectEqual(@as(?usize, 0), try momentIndex(&s, &.{capture}, target));
 }
 
 fn cmdProbe(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []const []const u8) !u8 {
@@ -6203,14 +6267,14 @@ fn probeRange(
 
     const range = resolveRangeOrFail(io, alloc, w, s, spec, ix, set);
     defer range.deinit(alloc);
-    const from_ix: usize = if (range.from) |f| momentIndex(all, f) orelse {
+    const from_ix: usize = if (range.from) |f| (try momentIndex(s, all, f)) orelse {
         try w.print("{s}{s}{s} the start of {s}{s}{s} is not a captured moment\n", .{
             ui.on(.red), ui.cross, ui.off(), ui.on(.bold), spec, ui.off(),
         });
         try ui.hint(w, "`sdt moments` lists what was captured; @save and @green always are");
         return 1;
     } else 0;
-    const to_ix = momentIndex(all, range.to) orelse {
+    const to_ix = (try momentIndex(s, all, range.to)) orelse {
         try w.print("{s}{s}{s} the end of {s}{s}{s} is not a captured moment\n", .{
             ui.on(.red), ui.cross, ui.off(), ui.on(.bold), spec, ui.off(),
         });
@@ -6470,6 +6534,7 @@ fn cmdGradeRef(
 // answers in sdt ids and `branchTipHex` only takes a branch name, so the git
 // side of the question is asked of git.
 fn gitShaOf(alloc: std.mem.Allocator, repo_path: []const u8, spec: []const u8) !?[]u8 {
+    if (try git.resolveCommitHex(alloc, repo_path, spec)) |sha| return try alloc.dupe(u8, &sha);
     const peeled = try std.fmt.allocPrint(alloc, "{s}^{{commit}}", .{spec});
     defer alloc.free(peeled);
     const out = proc.capture(
@@ -7740,41 +7805,117 @@ fn cmdClone(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, rest: []con
         });
     }
     // Create the destination as a superdetermine repo, then clone git into it.
-    var progress = git.Progress.init(io, w);
-    git.cloneGitOnly(alloc, src, into, &progress) catch {
-        const detail = git.lastError();
-        if (detail.len != 0) {
-            try w.print("{s}{s}{s} clone failed: {s}\n", .{ ui.on(.red), ui.cross, ui.off(), detail });
-        } else {
-            try w.print("{s}{s}{s} clone failed\n", .{ ui.on(.red), ui.cross, ui.off() });
-        }
-        try w.print("check the URL, your access, and that {s} is empty\n", .{into});
-        return;
-    };
-    var dest = try std.Io.Dir.cwd().openDir(io, into, .{});
-    defer dest.close(io);
-    var s = Store.init(io, alloc, dest) catch |e| switch (e) {
-        Store.Error.RepoExists => try Store.open(io, alloc, dest),
-        else => return e,
-    };
-    defer s.deinit();
-    git.importAll(&s, into, &progress) catch {
-        try w.print("{s}{s}{s} cloned, but importing the git history failed\n", .{
-            ui.on(.red), ui.cross, ui.off(),
+    const branch = cloneGitNative(io, alloc, w, src, into) catch |err| {
+        if (err == error.Canceled) return err;
+        const detail = switch (err) {
+            error.GitError => git.lastError(),
+            error.CheckoutPathCollision => "the checkout contains paths that differ only by case on this filesystem",
+            else => "",
+        };
+        try w.print("{s}{s}{s} clone failed: {s}\n", .{
+            ui.on(.red), ui.cross, ui.off(), if (detail.len == 0) @errorName(err) else detail,
         });
-        return;
+        return error.CloneFailed;
     };
+    defer alloc.free(branch);
     try w.print("{s}{s}{s} cloned into {s}{s}{s}\n", .{
         ui.on(.green), ui.check, ui.off(), ui.on(.cyan), into, ui.off(),
     });
-    const branch = s.headBranch() catch null;
-    defer if (branch) |b| alloc.free(b);
-    if (branch) |b| {
-        try w.print("  {s}on{s} {s}{s}{s}  {s}·{s}  {s}sdt log{s} to read it, {s}sdt grade{s} to see what works\n", .{
-            ui.on(.dim), ui.off(), ui.on(.magenta), b,        ui.off(),
-            ui.on(.dim), ui.off(), ui.on(.bold),    ui.off(), ui.on(.bold),
-            ui.off(),
+    try w.print("  {s}on{s} {s}{s}{s}  {s}·{s}  {s}sdt log{s} to read it, {s}sdt grade{s} to see what works\n", .{
+        ui.on(.dim), ui.off(), ui.on(.magenta), branch,   ui.off(),
+        ui.on(.dim), ui.off(), ui.on(.bold),    ui.off(), ui.on(.bold),
+        ui.off(),
+    });
+}
+
+fn cloneGitNative(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, source: []const u8, into: []const u8) ![]u8 {
+    const cwd = std.Io.Dir.cwd();
+    const current_path = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(current_path);
+    const destination = try std.fs.path.resolve(alloc, &.{ current_path, into });
+    defer alloc.free(destination);
+    const parent_path = std.fs.path.dirname(destination) orelse return error.InvalidCloneDestination;
+    const name = std.fs.path.basename(destination);
+    if (name.len == 0) return error.InvalidCloneDestination;
+    const parent = try cwd.createDirPathOpen(io, parent_path, .{});
+    defer parent.close(io);
+
+    const existing_permissions: ?std.Io.Dir.Permissions = existing: {
+        const dir = parent.openDir(io, name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => break :existing null,
+            else => return err,
+        };
+        defer dir.close(io);
+        var entries = dir.iterate();
+        if (try entries.next(io) != null) return error.DirNotEmpty;
+        break :existing (try dir.stat(io)).permissions;
+    };
+
+    var nonce: [16]u8 = undefined;
+    try io.randomSecure(&nonce);
+    const hex = std.fmt.bytesToHex(nonce, .lower);
+    var buffer: [64]u8 = undefined;
+    const scratch_name = try std.fmt.bufPrint(&buffer, ".sdt-clone-{s}", .{&hex});
+    try parent.createDir(io, scratch_name, .fromMode(0o700));
+    defer parent.deleteTree(io, scratch_name) catch {};
+    const scratch = try parent.openDir(io, scratch_name, .{ .follow_symlinks = false });
+    defer scratch.close(io);
+    const source_path = try std.fs.path.join(alloc, &.{ parent_path, scratch_name, "git" });
+    defer alloc.free(source_path);
+
+    var progress = git.Progress.init(io, w);
+    defer progress.finish();
+    try git.cloneBareSource(alloc, source, source_path, &progress);
+    try scratch.createDir(io, "repo", .default_dir);
+    const stage = try scratch.openDir(io, "repo", .{ .iterate = true, .follow_symlinks = false });
+    defer stage.close(io);
+    var s = try Store.init(io, alloc, stage);
+    defer s.deinit();
+    try git.importClonedHistory(&s, source_path, &progress);
+    try scratch.deleteTree(io, "git");
+    progress.finish();
+
+    const branch = try s.headBranch();
+    errdefer alloc.free(branch);
+    if (s.refExists(branch)) {
+        const head = try s.readChange(try s.readRef(branch));
+        defer object.freeChange(alloc, head);
+        try workspace.materializeFresh(&s, head.tree, stage, .{
+            .context = &progress,
+            .update = reportNativeCheckout,
         });
+    }
+    progress.finish();
+    try setClonedGitOrigin(io, alloc, &s, source);
+
+    if (existing_permissions) |permissions| {
+        try stage.setPermissions(io, permissions);
+        try scratch.rename("repo", parent, name, io);
+    } else {
+        try scratch.renamePreserve("repo", parent, name, io);
+    }
+    return branch;
+}
+
+fn reportNativeCheckout(context: *anyopaque, done: usize, total: usize) void {
+    const progress: *git.Progress = @ptrCast(@alignCast(context));
+    progress.update(.checking_out, done, total);
+}
+
+fn setClonedGitOrigin(io: std.Io, alloc: std.mem.Allocator, s: *Store, source: []const u8) !void {
+    if (std.mem.indexOfAny(u8, source, "\r\n") != null) return;
+    if (isUrl(source)) {
+        if (std.mem.startsWith(u8, source, "git@") and std.mem.indexOfAny(u8, source, "?#") == null) {
+            return config.set(s, "remote.origin.url", source);
+        }
+        const uri = std.Uri.parse(source) catch return;
+        if (uri.user == null and uri.password == null and uri.query == null and uri.fragment == null) {
+            try config.set(s, "remote.origin.url", source);
+        }
+    } else {
+        const path = std.Io.Dir.cwd().realPathFileAlloc(io, source, alloc) catch return;
+        defer alloc.free(path);
+        if (std.mem.indexOfAny(u8, path, "\r\n") == null) try config.set(s, "remote.origin.url", path);
     }
 }
 
@@ -7983,9 +8124,7 @@ fn stateToSend(
         .at => |m| m,
     };
 
-    const entries = try moment.entriesOf(s, m);
-    defer workspace.freeTreeEntries(alloc, entries);
-    const tree = try s.writeTree(.{ .entries = entries });
+    const tree = try moment.storeFullTree(s, m);
 
     const v = ix.best(tree, verdict.commandHash(set.command(.fast)), verdict.commandHash(set.command(.full)));
     const tier: verdict.Tier = if (v) |got| got.tier else if (set.has(.full)) .full else .fast;
@@ -8252,7 +8391,7 @@ fn receiveCode(
         try config.set(&s, lazy.thin_key, "true");
         s.thin = true;
     }
-    try materializeHead(io, alloc, &s, dest);
+    try materializeHead(alloc, &s, dest, null);
 
     try w.print("{s}{s}{s} received into {s}{s}{s}{s}\n", .{
         ui.on(.green), ui.check, ui.off(), ui.on(.cyan), into, ui.off(), if (thin) " (thin)" else "",
@@ -8396,13 +8535,18 @@ fn reportState(
     }
 }
 
-fn materializeHead(io: std.Io, alloc: std.mem.Allocator, s: *Store, dest: std.Io.Dir) !void {
-    _ = io;
+fn materializeHead(alloc: std.mem.Allocator, s: *Store, dest: std.Io.Dir, progress: ?*git.Progress) !void {
     const branch = try s.headBranch();
     defer alloc.free(branch);
     if (!s.refExists(branch)) return;
     const change = try s.readChange(try s.readRef(branch));
     defer object.freeChange(alloc, change);
+    if (progress) |p| {
+        return workspace.materializeFresh(s, change.tree, dest, .{
+            .context = p,
+            .update = reportNativeCheckout,
+        });
+    }
     try workspace.materialize(s, change.tree, dest);
 }
 
@@ -8539,8 +8683,10 @@ fn cloneLocal(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, src: []co
     defer from.deinit();
 
     std.Io.Dir.cwd().createDirPath(io, into) catch {};
-    var dest = try std.Io.Dir.cwd().openDir(io, into, .{});
+    var dest = try std.Io.Dir.cwd().openDir(io, into, .{ .iterate = true });
     defer dest.close(io);
+    var entries = dest.iterate();
+    const fresh = (try entries.next(io)) == null;
     var s = Store.init(io, alloc, dest) catch |e| switch (e) {
         Store.Error.RepoExists => try Store.open(io, alloc, dest),
         else => return e,
@@ -8553,7 +8699,10 @@ fn cloneLocal(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, src: []co
     try config.set(&s, lazy.thin_key, if (thin) "true" else "false");
     try config.set(&s, lazy.sources_key, src_abs);
     s.thin = thin;
-    try materializeHead(io, alloc, &s, dest);
+    var progress = git.Progress.init(io, w);
+    defer progress.finish();
+    try materializeHead(alloc, &s, dest, if (fresh and !thin and !from.thin) &progress else null);
+    progress.finish();
 
     var buf: [32]u8 = undefined;
     try w.print("{s}{s}{s} cloned into {s}{s}{s}{s}: {d} objects, {s}\n", .{
@@ -8597,7 +8746,7 @@ fn cloneServe(io: std.Io, alloc: std.mem.Allocator, w: *std.Io.Writer, seed: mes
         lazy.forgetHydrated(&s);
         s.thin = false;
     }
-    try materializeHead(io, alloc, &s, dest);
+    try materializeHead(alloc, &s, dest, null);
     try w.print("{s}{s}{s} cloned into {s}{s}{s}{s}\n", .{
         ui.on(.green), ui.check, ui.off(), ui.on(.cyan), into, ui.off(), if (thin) " (thin)" else "",
     });
@@ -9498,6 +9647,33 @@ test "status reports conflict markers a rewrite left inside a saved change" {
     try cmdStatus(io, alloc, f.w(), &.{});
     try std.testing.expect(std.mem.indexOf(u8, f.said(), "unresolved conflict") == null);
     try std.testing.expect(std.mem.indexOf(u8, f.said(), "clean, nothing to save") != null);
+}
+
+test "status detects edited binary and ignored tracked files after warming marker cache" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const markers = "<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs\n";
+    var f = try CliFixture.init();
+    defer f.deinit();
+
+    const binary = "\x00" ++ markers[1..];
+    try f.write("data.bin", binary);
+    try f.write("ignored.txt", "clean\n");
+    _ = try f.save("root");
+
+    try cmdStatus(io, alloc, f.w(), &.{"--json"});
+    try std.testing.expect(std.mem.indexOf(u8, f.said(), "\"marked\":[]") != null);
+    var clean = merge.CleanBlobs.load(&f.store, alloc);
+    defer clean.deinit();
+    try std.testing.expect(clean.keepKnownClean(try f.store.hashFileContent(binary)));
+
+    try f.root.deleteFile(io, "data.bin");
+    try f.write("data.bin", markers);
+    try f.write("ignored.txt", markers);
+    try f.write(".grignore", "ignored.txt\n");
+    f.clear();
+    try cmdStatus(io, alloc, f.w(), &.{"--json"});
+    try std.testing.expect(std.mem.indexOf(u8, f.said(), "\"marked\":[\"data.bin\",\"ignored.txt\"]") != null);
 }
 
 test "split takes -m after the path separator instead of eating it" {

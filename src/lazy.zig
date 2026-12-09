@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const object = @import("object.zig");
@@ -15,6 +16,7 @@ const moment = @import("moment.zig");
 const applog = @import("applog.zig");
 const gc = @import("gc.zig");
 const ui = @import("ui.zig");
+const native_pack = @import("native_pack.zig");
 const Store = store_mod.Store;
 const Oid = oid.Oid;
 
@@ -483,12 +485,39 @@ pub const Referenced = struct {
     }
 };
 
-fn blobsOfTree(st: *Store, alloc: std.mem.Allocator, tree_oid: Oid, blobs: *OidSet) !void {
-    const raw = st.readRawLocal(tree_oid) catch return;
-    defer alloc.free(raw);
-    const tree = object.Tree.decode(alloc, raw) catch return;
-    defer object.freeTree(alloc, tree);
-    for (tree.entries) |e| try blobs.put(e.blob.bytes, {});
+const WalkedTrees = std.AutoHashMap([Oid.len]u8, enum { flat, directory });
+
+fn blobsOfTree(st: *Store, alloc: std.mem.Allocator, tree_oid: Oid, walked: *WalkedTrees, blobs: *OidSet) !void {
+    const Node = struct { id: Oid, directory: bool = false };
+    var stack: std.ArrayList(Node) = .empty;
+    defer stack.deinit(alloc);
+    try stack.append(alloc, .{ .id = tree_oid });
+    while (stack.pop()) |node| {
+        if (walked.get(node.id.bytes)) |known| {
+            if (node.directory and known != .directory) return Store.Error.CorruptObject;
+            continue;
+        }
+        const raw = try st.readRawLocal(node.id);
+        defer st.alloc.free(raw);
+        if (object.Directory.isEncoding(raw)) {
+            if (!Oid.ofBytes(raw).eql(node.id)) return Store.Error.ObjectIdMismatch;
+            try walked.put(node.id.bytes, .directory);
+            var entries = try object.Directory.Iterator.init(raw);
+            while (try entries.next()) |e| {
+                if (e.mode == null) {
+                    try stack.append(alloc, .{ .id = e.id, .directory = true });
+                } else {
+                    try blobs.put(e.id.bytes, {});
+                }
+            }
+        } else {
+            if (node.directory) return Store.Error.CorruptObject;
+            const tree = try object.Tree.decode(alloc, raw);
+            defer object.freeTree(alloc, tree);
+            try walked.put(node.id.bytes, .flat);
+            for (tree.entries) |e| try blobs.put(e.blob.bytes, {});
+        }
+    }
 }
 
 pub fn referenced(st: *Store, alloc: std.mem.Allocator) !Referenced {
@@ -497,6 +526,8 @@ pub fn referenced(st: *Store, alloc: std.mem.Allocator) !Referenced {
 
     var seen = OidSet.init(alloc);
     defer seen.deinit();
+    var walked = WalkedTrees.init(alloc);
+    defer walked.deinit();
     var stack: std.ArrayList(Oid) = .empty;
     defer stack.deinit(alloc);
 
@@ -517,8 +548,7 @@ pub fn referenced(st: *Store, alloc: std.mem.Allocator) !Referenced {
         const change = object.Change.decode(alloc, raw) catch continue;
         defer object.freeChange(alloc, change);
         for (change.parents) |p| try stack.append(alloc, p);
-        if ((try seen.getOrPut(change.tree.bytes)).found_existing) continue;
-        try blobsOfTree(st, alloc, change.tree, &out.blobs);
+        try blobsOfTree(st, alloc, change.tree, &walked, &out.blobs);
     }
 
     const captured = moment.reachableObjects(st, alloc) catch &[_]Oid{};
@@ -549,16 +579,15 @@ pub fn headChunks(st: *Store, alloc: std.mem.Allocator) !OidSet {
     var set = OidSet.init(alloc);
     errdefer set.deinit();
     const tree_oid = branches.headTree(st) orelse return set;
-    const raw = st.readRawLocal(tree_oid) catch return set;
-    defer alloc.free(raw);
-    const tree = object.Tree.decode(alloc, raw) catch return set;
-    defer object.freeTree(alloc, tree);
     var manifests = OidSet.init(alloc);
     defer manifests.deinit();
-    for (tree.entries) |e| {
-        if ((try manifests.getOrPut(e.blob.bytes)).found_existing) continue;
-        const braw = st.readRawLocal(e.blob) catch continue;
-        defer alloc.free(braw);
+    var walked = WalkedTrees.init(alloc);
+    defer walked.deinit();
+    try blobsOfTree(st, alloc, tree_oid, &walked, &manifests);
+    var it = manifests.keyIterator();
+    while (it.next()) |id| {
+        const braw = st.readRawLocal(.{ .bytes = id.* }) catch continue;
+        defer st.alloc.free(braw);
         const blob = object.Blob.decode(alloc, braw) catch continue;
         defer alloc.free(blob.chunks);
         for (blob.chunks) |c| try set.put(c.bytes, {});
@@ -588,7 +617,11 @@ pub fn census(st: *Store, alloc: std.mem.Allocator) !Census {
     };
     var it = refd.chunks.keyIterator();
     while (it.next()) |k| {
-        const size = st.sizeOnDisk(.{ .bytes = k.* }) orelse continue;
+        const id: Oid = .{ .bytes = k.* };
+        const size = st.sizeOnDisk(id) orelse present: {
+            if (!st.has(id)) continue;
+            break :present 0;
+        };
         out.held += 1;
         out.held_bytes += size;
     }
@@ -600,21 +633,35 @@ pub const Dropped = struct {
     bytes: u64 = 0,
 };
 
+const PackedChunkRetention = struct {
+    dropped: *const OidSet,
+
+    pub fn contains(self: PackedChunkRetention, id: [Oid.len]u8) bool {
+        return !self.dropped.contains(id);
+    }
+};
+
 pub fn thinOut(st: *Store, alloc: std.mem.Allocator) !Dropped {
     var refd = try referenced(st, alloc);
     defer refd.deinit();
     var keep = try headChunks(st, alloc);
     defer keep.deinit();
+    var physical = try gc.physicalStorage(st, alloc);
+    defer physical.deinit();
+    var dropped = OidSet.init(alloc);
+    defer dropped.deinit();
     var out: Dropped = .{};
     var it = refd.chunks.keyIterator();
     while (it.next()) |k| {
-        if (keep.contains(k.*)) continue;
+        if (keep.contains(k.*) or physical.contains(k.*)) continue;
         const o = Oid{ .bytes = k.* };
         const size = st.sizeOnDisk(o) orelse continue;
         st.deleteRaw(o) catch continue;
+        try dropped.put(k.*, {});
         out.objects += 1;
         out.bytes += size;
     }
+    if (dropped.count() != 0) _ = try st.compactPacks(PackedChunkRetention{ .dropped = &dropped }, false);
     return out;
 }
 
@@ -709,15 +756,51 @@ fn skippedName(name: []const u8) bool {
     if (std.mem.eql(u8, name, "objects") or std.mem.eql(u8, name, "index") or
         std.mem.eql(u8, name, "mesh") or std.mem.eql(u8, name, hydrated_log) or
         std.mem.eql(u8, name, "worktrees") or std.mem.eql(u8, name, "gitmirror") or
-        std.mem.eql(u8, name, ".DS_Store")) return true;
+        std.mem.eql(u8, name, store_mod.object_publication_lock) or std.mem.eql(u8, name, ".DS_Store")) return true;
     if (std.mem.startsWith(u8, name, "tmp-") or std.mem.startsWith(u8, name, "marker-")) return true;
     if (std.mem.startsWith(u8, name, "apricot-")) return true;
     return false;
 }
 
+extern "c" fn fclonefileat(source: c_int, dest_dir: c_int, dest_path: [*:0]const u8, flags: u32) c_int;
+
+fn copyNativePack(io: std.Io, src: std.Io.Dir, basename: []const u8, dest: std.Io.Dir, path: []const u8) !u64 {
+    const file = try src.openFile(io, basename, .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    if (builtin.os.tag == .macos) {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const name = try std.mem.printSentinel(&buffer, "{s}", .{path}, 0);
+        const no_owner_copy = 0x0002;
+        if (fclonefileat(file.handle, dest.handle, name, no_owner_copy) == 0) return file.length(io);
+    }
+    _ = try src.updateFile(io, basename, dest, path, .{});
+    return file.length(io);
+}
+
+fn thinObjectIds(from: *Store, alloc: std.mem.Allocator) ![]Oid {
+    var keep = try headChunks(from, alloc);
+    defer keep.deinit();
+    var chunks = OidSet.init(alloc);
+    defer chunks.deinit();
+    var marked = try gc.markWithChunks(from, alloc, &chunks);
+    defer marked.deinit();
+    var retained: std.ArrayList(Oid) = .empty;
+    errdefer retained.deinit(alloc);
+    var mit = marked.keyIterator();
+    while (mit.next()) |k| {
+        if (chunks.contains(k.*) and !keep.contains(k.*)) continue;
+        try retained.append(alloc, .{ .bytes = k.* });
+    }
+    std.mem.sort(Oid, retained.items, {}, shardLessThan);
+    return retained.toOwnedSlice(alloc);
+}
+
 pub fn copyRepo(from: *Store, to: *Store, thin: bool) !Filled {
     const io = from.io;
     const alloc = from.alloc;
+    var pack_bytes: u64 = 0;
+    const ids = if (thin) try thinObjectIds(from, alloc) else try sync.looseObjectIds(from, alloc);
+    defer alloc.free(ids);
 
     var src = try from.root.openDir(io, ".", .{ .iterate = true });
     defer src.close(io);
@@ -726,6 +809,15 @@ pub fn copyRepo(from: *Store, to: *Store, thin: bool) !Filled {
     while (try walker.next(io)) |entry| {
         const top = if (std.mem.indexOfScalar(u8, entry.path, '/')) |c| entry.path[0..c] else entry.path;
         if (skippedName(top)) continue;
+        if (std.mem.eql(u8, top, native_pack.dir_name)) {
+            if (thin) continue;
+            if (entry.kind == .file) {
+                if (native_pack.isPackName(entry.basename)) {
+                    pack_bytes += try copyNativePack(io, entry.dir, entry.basename, to.root, entry.path);
+                }
+                continue;
+            }
+        }
         switch (entry.kind) {
             .directory => {
                 try to.root.createDirPath(io, entry.path);
@@ -736,28 +828,15 @@ pub fn copyRepo(from: *Store, to: *Store, thin: bool) !Filled {
         }
     }
 
-    const ids = if (thin) blk: {
-        var keep = try headChunks(from, alloc);
-        defer keep.deinit();
-        var chunks = OidSet.init(alloc);
-        defer chunks.deinit();
-        var marked = try gc.markWithChunks(from, alloc, &chunks);
-        defer marked.deinit();
-        var retained: std.ArrayList(Oid) = .empty;
-        errdefer retained.deinit(alloc);
-        var mit = marked.keyIterator();
-        while (mit.next()) |k| {
-            if (chunks.contains(k.*) and !keep.contains(k.*)) continue;
-            try retained.append(alloc, .{ .bytes = k.* });
-        }
-        std.mem.sort(Oid, retained.items, {}, shardLessThan);
-        break :blk try retained.toOwnedSlice(alloc);
-    } else try sync.objectIds(from, alloc);
-    defer alloc.free(ids);
-
+    const bulk = !thin and ids.len >= 128;
+    if (bulk) try to.beginImportPack();
+    errdefer if (bulk) to.abortImportPack();
     const copied = try to.copyRawLocals(from, ids);
+    if (bulk) try to.finishImportPack();
     to.gear = null;
-    return .{ .objects = copied.objects, .bytes = copied.bytes };
+    const packed_ids = if (pack_bytes != 0) try from.packedIds() else &.{};
+    defer if (pack_bytes != 0) from.alloc.free(packed_ids);
+    return .{ .objects = copied.objects + packed_ids.len, .bytes = copied.bytes + pack_bytes };
 }
 
 fn shardLessThan(_: void, a: Oid, b: Oid) bool {
@@ -791,6 +870,59 @@ fn commitFiles(st: *Store, branch: []const u8, files: []const FileSpec, parents:
     });
     try st.updateRef(branch, change);
     return change;
+}
+
+test "copyRepo batches loose native objects and copies them independently" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try tmp.dir.createDirPathOpen(io, "source", .{});
+    defer source.close(io);
+    const middle = try tmp.dir.createDirPathOpen(io, "middle", .{});
+    defer middle.close(io);
+    const target = try tmp.dir.createDirPathOpen(io, "target", .{});
+    defer target.close(io);
+
+    var from = try Store.init(io, alloc, source);
+    defer from.deinit();
+    var staged = try Store.init(io, alloc, middle);
+    defer staged.deinit();
+    var to = try Store.init(io, alloc, target);
+    defer to.deinit();
+
+    var names: [64][24]u8 = undefined;
+    var contents: [64][24]u8 = undefined;
+    var files: [64]FileSpec = undefined;
+    for (&files, 0..) |*file, i| {
+        file.* = .{
+            .path = try std.fmt.bufPrint(&names[i], "file-{d}", .{i}),
+            .content = try std.fmt.bufPrint(&contents[i], "native content {d}", .{i}),
+        };
+    }
+    const change = try commitFiles(&from, "main", &files, &.{}, 1);
+    const bulk = try copyRepo(&from, &staged, false);
+    const cloned = try copyRepo(&staged, &to, false);
+    try testing.expectEqual(@as(usize, 130), bulk.objects);
+    try testing.expectEqual(bulk.objects, cloned.objects);
+
+    const kept = try sync.looseObjectIds(&to, alloc);
+    defer alloc.free(kept);
+    try testing.expectEqual(@as(usize, 0), kept.len);
+    try staged.root.deleteTree(io, native_pack.dir_name);
+    try testing.expect(change.eql(try to.readRef("main")));
+    const stored = try to.readChange(change);
+    defer object.freeChange(alloc, stored);
+    const tree = try to.readTree(stored.tree);
+    defer object.freeTree(alloc, tree);
+    for (files) |file| {
+        const entry = for (tree.entries) |e| {
+            if (std.mem.eql(u8, e.path, file.path)) break e;
+        } else return error.TestUnexpectedResult;
+        const content = try to.readFileContent(entry.blob);
+        defer alloc.free(content);
+        try testing.expectEqualStrings(file.content, content);
+    }
 }
 
 const old_files = [_]FileSpec{
@@ -1031,6 +1163,62 @@ test "copyRepo thin keeps every manifest and drops only chunks outside the head 
     try testing.expect(holdsAll(&dst, old_chunks));
     const c = try census(&dst, alloc);
     try testing.expectEqual(c.referenced, c.held);
+}
+
+test "copyRepo thin keeps native directories and hydrates historical file content" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var source = testing.tmpDir(.{});
+    defer source.cleanup();
+    var target = testing.tmpDir(.{});
+    defer target.cleanup();
+    var src = try Store.init(io, alloc, source.dir);
+    defer src.deinit();
+    var dst = try Store.init(io, alloc, target.dir);
+    defer dst.deinit();
+
+    try src.beginImportPack();
+    const old_blob = try src.writeFileContent("old packed data");
+    const new_blob = try src.writeFileContent("new packed data");
+    const old_leaf = try src.writeDirectory(&.{.{ .name = "file", .mode = .regular, .id = old_blob }});
+    const new_leaf = try src.writeDirectory(&.{.{ .name = "file", .mode = .regular, .id = new_blob }});
+    const old_root = try src.writeDirectory(&.{.{ .name = "src", .mode = null, .id = old_leaf }});
+    const new_root = try src.writeDirectory(&.{.{ .name = "src", .mode = null, .id = new_leaf }});
+    var change: object.Change = .{
+        .tree = old_root,
+        .parents = &.{},
+        .change_id = @splat(1),
+        .timestamp = 1,
+        .tz_offset_min = 0,
+        .author = "Tester <test@example.com>",
+        .message = "native directory history",
+    };
+    const old = try src.writeChange(change);
+    change.tree = new_root;
+    change.parents = &.{old};
+    const head = try src.writeChange(change);
+    try src.finishImportPack();
+    try src.updateRef("main", head);
+
+    _ = try copyRepo(&src, &dst, true);
+    try testing.expect((try dst.readRef("main")).eql(head));
+    try testing.expect(dst.has(old_root) and dst.has(old_leaf) and dst.has(old_blob));
+    try testing.expect(dst.has(new_root) and dst.has(new_leaf) and dst.has(new_blob));
+    const old_chunk = Oid.ofBytes("old packed data");
+    try testing.expect(!dst.has(old_chunk));
+    try testing.expect(dst.has(Oid.ofBytes("new packed data")));
+
+    const source_path = try source.dir.realPathFileAlloc(io, store_mod.dir_name, alloc);
+    defer alloc.free(source_path);
+    try config.set(&dst, sources_key, source_path);
+    dst.thin = true;
+    try ensureTree(&dst, old_root);
+    try testing.expect(dst.has(old_chunk));
+
+    change.tree = try src.writeDirectory(&.{.{ .name = "broken", .mode = null, .id = Oid.ofBytes("missing child") }});
+    try src.updateRef("broken", try src.writeChange(change));
+    try testing.expectError(Store.Error.ObjectNotFound, copyRepo(&src, &dst, true));
+    try testing.expect(!dst.refExists("broken"));
 }
 
 test "gc in a thin store drops only chunks a source holds and keeps every manifest" {

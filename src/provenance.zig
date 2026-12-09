@@ -73,24 +73,61 @@ pub fn get(store: *Store, alloc: std.mem.Allocator, change: Oid) !?Entry {
     const data = store.root.readFileAlloc(store.io, "provenance", alloc, .unlimited) catch return null;
     defer alloc.free(data);
 
-    var found: ?Entry = null;
+    var found: ?EncodedEntry = null;
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |raw| {
-        if (raw.len == 0) continue;
-        const parsed = (try parseLine(alloc, raw)) orelse continue;
-        if (std.mem.eql(u8, &parsed.hex, &hex)) {
-            if (found) |e| freeEntry(alloc, e);
-            found = parsed.entry;
-        } else {
-            freeEntry(alloc, parsed.entry);
-        }
+        const parsed = parseLine(raw) orelse continue;
+        if (std.mem.eql(u8, parsed.hex, &hex)) found = parsed.entry;
     }
-    return found;
+    return if (found) |entry| try entry.decode(alloc) else null;
 }
 
-const Parsed = struct { hex: [Oid.len * 2]u8, entry: Entry };
+pub const Index = struct {
+    data: ?[]u8 = null,
+    entries: std.StringHashMapUnmanaged(EncodedEntry) = .empty,
 
-fn parseLine(alloc: std.mem.Allocator, raw: []const u8) !?Parsed {
+    pub fn load(store: *Store, alloc: std.mem.Allocator) !Index {
+        var out: Index = .{};
+        const data = store.root.readFileAlloc(store.io, "provenance", alloc, .unlimited) catch return out;
+        out.data = data;
+        errdefer out.deinit(alloc);
+
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |raw| {
+            const parsed = parseLine(raw) orelse continue;
+            try out.entries.put(alloc, parsed.hex, parsed.entry);
+        }
+        return out;
+    }
+
+    pub fn deinit(self: *Index, alloc: std.mem.Allocator) void {
+        self.entries.deinit(alloc);
+        if (self.data) |data| alloc.free(data);
+    }
+
+    pub fn get(self: *const Index, alloc: std.mem.Allocator, change: Oid) !?Entry {
+        var hex: [Oid.len * 2]u8 = undefined;
+        const entry = self.entries.get(change.toHex(&hex)) orelse return null;
+        return try entry.decode(alloc);
+    }
+};
+
+const EncodedEntry = struct {
+    agent: []const u8,
+    prompt: []const u8,
+    timestamp: i64,
+
+    fn decode(self: EncodedEntry, alloc: std.mem.Allocator) !Entry {
+        const agent = try unescape(alloc, self.agent);
+        errdefer alloc.free(agent);
+        const prompt = try unescape(alloc, self.prompt);
+        return .{ .agent = agent, .prompt = prompt, .timestamp = self.timestamp };
+    }
+};
+
+const Parsed = struct { hex: []const u8, entry: EncodedEntry };
+
+fn parseLine(raw: []const u8) ?Parsed {
     const sp1 = std.mem.indexOfScalar(u8, raw, ' ') orelse return null;
     const hex_str = raw[0..sp1];
     if (hex_str.len != Oid.len * 2) return null;
@@ -100,14 +137,10 @@ fn parseLine(alloc: std.mem.Allocator, raw: []const u8) !?Parsed {
     const tail = rest[sp2 + 1 ..];
     const tab = std.mem.indexOfScalar(u8, tail, '\t') orelse return null;
 
-    const agent = try unescape(alloc, tail[0..tab]);
-    errdefer alloc.free(agent);
-    const prompt = try unescape(alloc, tail[tab + 1 ..]);
-    errdefer alloc.free(prompt);
-
-    var hex: [Oid.len * 2]u8 = undefined;
-    @memcpy(&hex, hex_str);
-    return .{ .hex = hex, .entry = .{ .agent = agent, .prompt = prompt, .timestamp = ts } };
+    return .{
+        .hex = hex_str,
+        .entry = .{ .agent = tail[0..tab], .prompt = tail[tab + 1 ..], .timestamp = ts },
+    };
 }
 
 pub fn freeEntry(alloc: std.mem.Allocator, entry: Entry) void {
@@ -132,13 +165,11 @@ pub fn all(store: *Store, alloc: std.mem.Allocator) ![]Record {
 
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |raw| {
-        if (raw.len == 0) continue;
-        const parsed = (try parseLine(alloc, raw)) orelse continue;
-        const change = Oid.fromHex(&parsed.hex) catch {
-            freeEntry(alloc, parsed.entry);
-            continue;
-        };
-        try out.append(alloc, .{ .change = change, .entry = parsed.entry });
+        const parsed = parseLine(raw) orelse continue;
+        const change = Oid.fromHex(parsed.hex) catch continue;
+        const entry = try parsed.entry.decode(alloc);
+        errdefer freeEntry(alloc, entry);
+        try out.append(alloc, .{ .change = change, .entry = entry });
     }
     return out.toOwnedSlice(alloc);
 }
@@ -222,6 +253,46 @@ test "re-record overrides with newer entry" {
     try testing.expectEqualStrings("opus", got.agent);
     try testing.expectEqualStrings("second prompt", got.prompt);
     try testing.expectEqual(@as(i64, 200), got.timestamp);
+}
+
+test "index keeps the last matching valid record with exact escaping" {
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var s = try Store.init(io, alloc, tmp.dir);
+    defer s.deinit();
+
+    const change = Oid.ofBytes("a recorded change");
+    const other = Oid.ofBytes("another change");
+    var empty = try Index.load(&s, alloc);
+    defer empty.deinit(alloc);
+    try testing.expect((try empty.get(alloc, change)) == null);
+
+    try record(&s, change, "first", "original", 300);
+    try record(&s, other, "other", "different change", 200);
+    const agent = "agent\tand \\";
+    const prompt = "one\ntwo\tthree";
+    try record(&s, change, agent, prompt, 100);
+
+    var hex: [Oid.len * 2]u8 = undefined;
+    _ = change.toHex(&hex);
+    var line: [128]u8 = undefined;
+    try applog.append(&s, "provenance", try std.fmt.bufPrint(&line, "{s} broken invalid\trecord\n", .{&hex}));
+    for (&hex) |*ch| ch.* = std.ascii.toUpper(ch.*);
+    try applog.append(&s, "provenance", try std.fmt.bufPrint(&line, "{s} 1 different\tspelling\n", .{&hex}));
+
+    var records = try Index.load(&s, alloc);
+    defer records.deinit(alloc);
+    const entry = (try records.get(alloc, change)).?;
+    defer freeEntry(alloc, entry);
+    try testing.expectEqualStrings(agent, entry.agent);
+    try testing.expectEqualStrings(prompt, entry.prompt);
+    try testing.expectEqual(@as(i64, 100), entry.timestamp);
+    const separate = (try records.get(alloc, other)).?;
+    defer freeEntry(alloc, separate);
+    try testing.expectEqualStrings("other", separate.agent);
+    try testing.expect((try records.get(alloc, Oid.ofBytes("missing"))) == null);
 }
 
 test "all lists every record in order" {

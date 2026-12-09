@@ -264,92 +264,28 @@ fn parseRoot(alloc: std.mem.Allocator, text: []const u8) ![]Ref {
     return out.toOwnedSlice(alloc);
 }
 
-const Seen = std.AutoHashMap([32]u8, void);
-
 fn oidLessThan(_: void, a: Oid, b: Oid) bool {
     return std.mem.lessThan(u8, &a.bytes, &b.bytes);
 }
 
 pub fn collectReachable(st: *Store, alloc: std.mem.Allocator, roots: []const Ref) ![]Oid {
-    var seen = Seen.init(alloc);
-    defer seen.deinit();
-
-    var out: std.ArrayList(Oid) = .empty;
-    errdefer out.deinit(alloc);
-
-    var stack: std.ArrayList(Oid) = .empty;
-    defer stack.deinit(alloc);
-    for (roots) |r| try stack.append(alloc, r.target);
-
-    while (stack.pop()) |o| {
-        if (o.isZero()) continue;
-        if ((try seen.getOrPut(o.bytes)).found_existing) continue;
-        try out.append(alloc, o);
-
-        const change = try st.readChange(o);
-        defer object.freeChange(st.alloc, change);
-        for (change.parents) |p| try stack.append(alloc, p);
-
-        if ((try seen.getOrPut(change.tree.bytes)).found_existing) continue;
-        try out.append(alloc, change.tree);
-
-        const tree = try st.readTree(change.tree);
-        defer object.freeTree(st.alloc, tree);
-        for (tree.entries) |e| {
-            if ((try seen.getOrPut(e.blob.bytes)).found_existing) continue;
-            try out.append(alloc, e.blob);
-
-            const raw = try st.readRaw(e.blob);
-            defer st.alloc.free(raw);
-            const blob = try object.Blob.decode(st.alloc, raw);
-            defer st.alloc.free(blob.chunks);
-            for (blob.chunks) |c| {
-                if ((try seen.getOrPut(c.bytes)).found_existing) continue;
-                try out.append(alloc, c);
-            }
-        }
-    }
-
-    const list = try out.toOwnedSlice(alloc);
-    std.mem.sort(Oid, list, {}, oidLessThan);
-    return list;
+    var graph = ObjectGraph.init(st, alloc);
+    defer graph.deinit();
+    try graph.walkChanges({}, roots, null);
+    return graph.sortedIds();
 }
 
 pub fn collectTree(st: *Store, alloc: std.mem.Allocator, tree_oid: Oid) ![]Oid {
-    var seen = Seen.init(alloc);
-    defer seen.deinit();
-
-    var out: std.ArrayList(Oid) = .empty;
-    errdefer out.deinit(alloc);
-
-    try seen.put(tree_oid.bytes, {});
-    try out.append(alloc, tree_oid);
-
-    const tree = try st.readTree(tree_oid);
-    defer object.freeTree(st.alloc, tree);
-    for (tree.entries) |e| {
-        if ((try seen.getOrPut(e.blob.bytes)).found_existing) continue;
-        try out.append(alloc, e.blob);
-
-        const raw = try st.readRaw(e.blob);
-        defer st.alloc.free(raw);
-        const blob = try object.Blob.decode(st.alloc, raw);
-        defer st.alloc.free(blob.chunks);
-        for (blob.chunks) |c| {
-            if ((try seen.getOrPut(c.bytes)).found_existing) continue;
-            try out.append(alloc, c);
-        }
-    }
-
-    const list = try out.toOwnedSlice(alloc);
-    std.mem.sort(Oid, list, {}, oidLessThan);
-    return list;
+    var graph = ObjectGraph.init(st, alloc);
+    defer graph.deinit();
+    try graph.walkTree({}, tree_oid, .chunks);
+    return graph.sortedIds();
 }
 
-fn obtain(st: *Store, alloc: std.mem.Allocator, src: anytype, o: Oid) ![]u8 {
+fn obtain(st: *Store, src: anytype, o: Oid) ![]u8 {
     if (st.has(o)) return st.readRaw(o);
-    const raw = try src.fetch(alloc, o);
-    errdefer alloc.free(raw);
+    const raw = try src.fetch(st.alloc, o);
+    errdefer st.alloc.free(raw);
     st.writeRawMatching(o, raw) catch |err| switch (err) {
         Store.Error.ObjectIdMismatch => return Error.HashMismatch,
         else => return err,
@@ -364,67 +300,132 @@ const GraphVisit = packed struct(u8) {
     tree: GraphLevel = .unseen,
     blob: GraphLevel = .unseen,
     chunk: bool = false,
-    reserved: u2 = 0,
+    directory: bool = false,
+    reserved: bool = false,
 };
 
-const GraphSeen = std.AutoHashMap([Oid.len]u8, GraphVisit);
+const ObjectGraph = struct {
+    const TreeNode = struct { id: Oid, directory: bool = false };
 
-fn graphVisit(seen: *GraphSeen, o: Oid) !*GraphVisit {
-    const entry = try seen.getOrPut(o.bytes);
-    if (!entry.found_existing) entry.value_ptr.* = .{};
-    return entry.value_ptr;
-}
+    st: *Store,
+    alloc: std.mem.Allocator,
+    seen: std.AutoHashMap([Oid.len]u8, GraphVisit),
+    ids: std.ArrayList(Oid) = .empty,
+    trees: std.ArrayList(TreeNode) = .empty,
 
-fn importGraph(st: *Store, alloc: std.mem.Allocator, src: anytype, refs: []const Ref, thin: bool) !void {
-    var seen = GraphSeen.init(alloc);
-    defer seen.deinit();
+    fn init(st: *Store, alloc: std.mem.Allocator) ObjectGraph {
+        return .{ .st = st, .alloc = alloc, .seen = .init(alloc) };
+    }
 
-    var stack: std.ArrayList(Oid) = .empty;
-    defer stack.deinit(alloc);
-    for (refs) |r| try stack.append(alloc, r.target);
+    fn deinit(self: *ObjectGraph) void {
+        self.seen.deinit();
+        self.ids.deinit(self.alloc);
+        self.trees.deinit(self.alloc);
+    }
 
-    const head_change: ?Oid = if (thin) refs[headRefIndex(st, refs)].target else null;
+    fn sortedIds(self: *ObjectGraph) ![]Oid {
+        const list = try self.ids.toOwnedSlice(self.alloc);
+        std.mem.sort(Oid, list, {}, oidLessThan);
+        return list;
+    }
 
-    while (stack.pop()) |o| {
-        if (o.isZero()) continue;
-        const change_visit = try graphVisit(&seen, o);
-        if (change_visit.change) continue;
-        change_visit.change = true;
+    fn visit(self: *ObjectGraph, src: anytype, o: Oid) !*GraphVisit {
+        const entry = try self.seen.getOrPut(o.bytes);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .{};
+            if (@TypeOf(src) == void) try self.ids.append(self.alloc, o);
+        }
+        return entry.value_ptr;
+    }
 
-        const change_raw = try obtain(st, alloc, src, o);
-        defer alloc.free(change_raw);
-        const change = try object.Change.decode(alloc, change_raw);
-        defer object.freeChange(alloc, change);
-        for (change.parents) |p| try stack.append(alloc, p);
+    fn read(self: *ObjectGraph, src: anytype, o: Oid) ![]u8 {
+        return if (@TypeOf(src) == void) self.st.readRaw(o) else obtain(self.st, src, o);
+    }
 
-        const level: GraphLevel = if (head_change) |h| (if (h.eql(o)) .chunks else .metadata) else .chunks;
-        const tree_visit = try graphVisit(&seen, change.tree);
-        if (tree_visit.tree == level or tree_visit.tree == .chunks) continue;
-        tree_visit.tree = level;
-        const tree_raw = try obtain(st, alloc, src, change.tree);
-        defer alloc.free(tree_raw);
-        const tree = try object.Tree.decode(alloc, tree_raw);
-        defer object.freeTree(alloc, tree);
+    fn walkChanges(self: *ObjectGraph, src: anytype, refs: []const Ref, head_change: ?Oid) !void {
+        var stack: std.ArrayList(Oid) = .empty;
+        defer stack.deinit(self.alloc);
+        for (refs) |r| try stack.append(self.alloc, r.target);
 
-        for (tree.entries) |e| {
-            const blob_visit = try graphVisit(&seen, e.blob);
-            if (blob_visit.blob == level or blob_visit.blob == .chunks) continue;
-            blob_visit.blob = level;
-            const blob_raw = try obtain(st, alloc, src, e.blob);
-            defer alloc.free(blob_raw);
-            if (level == .metadata) continue;
-            const blob = try object.Blob.decode(alloc, blob_raw);
-            defer alloc.free(blob.chunks);
-            for (blob.chunks) |c| {
-                const chunk_visit = try graphVisit(&seen, c);
-                if (chunk_visit.chunk or chunk_visit.change or chunk_visit.tree != .unseen or chunk_visit.blob != .unseen) continue;
-                chunk_visit.chunk = true;
-                const chunk = try obtain(st, alloc, src, c);
-                alloc.free(chunk);
+        const alloc = self.st.alloc;
+        while (stack.pop()) |o| {
+            if (o.isZero()) continue;
+            const change_visit = try self.visit(src, o);
+            if (change_visit.change) continue;
+            change_visit.change = true;
+
+            const raw = try self.read(src, o);
+            defer alloc.free(raw);
+            const change = try object.Change.decode(alloc, raw);
+            defer object.freeChange(alloc, change);
+            try stack.appendSlice(self.alloc, change.parents);
+
+            const level: GraphLevel = if (head_change) |h| (if (h.eql(o)) .chunks else .metadata) else .chunks;
+            try self.walkTree(src, change.tree, level);
+        }
+    }
+
+    fn walkTree(self: *ObjectGraph, src: anytype, root: Oid, level: GraphLevel) !void {
+        try self.trees.append(self.alloc, .{ .id = root });
+        const alloc = self.st.alloc;
+        while (self.trees.pop()) |node| {
+            const tree_visit = try self.visit(src, node.id);
+            if (tree_visit.tree == level or tree_visit.tree == .chunks) {
+                if (node.directory and !tree_visit.directory) return error.WrongKind;
+                continue;
+            }
+            const raw = try self.read(src, node.id);
+            defer alloc.free(raw);
+            const directory = object.Directory.isEncoding(raw);
+            if (node.directory and !directory) return error.WrongKind;
+            tree_visit.tree = level;
+            tree_visit.directory = directory;
+
+            if (directory) {
+                if (!Oid.ofBytes(raw).eql(node.id)) return Error.HashMismatch;
+                var iter = try object.Directory.Iterator.init(raw);
+                while (try iter.next()) |entry| {
+                    if (entry.mode == null) {
+                        try self.trees.append(self.alloc, .{ .id = entry.id, .directory = true });
+                    } else {
+                        try self.walkBlob(src, entry.id, level);
+                    }
+                }
+            } else {
+                const tree = try object.Tree.decode(alloc, raw);
+                defer object.freeTree(alloc, tree);
+                for (tree.entries) |entry| try self.walkBlob(src, entry.blob, level);
             }
         }
     }
 
+    fn walkBlob(self: *ObjectGraph, src: anytype, o: Oid, level: GraphLevel) !void {
+        const blob_visit = try self.visit(src, o);
+        if (blob_visit.blob == level or blob_visit.blob == .chunks) return;
+        blob_visit.blob = level;
+        const alloc = self.st.alloc;
+        const raw = try self.read(src, o);
+        defer alloc.free(raw);
+        if (level == .metadata) return;
+        const blob = try object.Blob.decode(alloc, raw);
+        defer alloc.free(blob.chunks);
+        for (blob.chunks) |c| {
+            const chunk_visit = try self.visit(src, c);
+            if (chunk_visit.chunk or chunk_visit.change or chunk_visit.tree != .unseen or chunk_visit.blob != .unseen) continue;
+            chunk_visit.chunk = true;
+            if (@TypeOf(src) != void) {
+                const chunk = try self.read(src, c);
+                alloc.free(chunk);
+            }
+        }
+    }
+};
+
+fn importGraph(st: *Store, alloc: std.mem.Allocator, src: anytype, refs: []const Ref, thin: bool) !void {
+    var graph = ObjectGraph.init(st, alloc);
+    defer graph.deinit();
+    const head_change: ?Oid = if (thin) refs[headRefIndex(st, refs)].target else null;
+    try graph.walkChanges(src, refs, head_change);
     for (refs) |r| try st.updateRef(r.name, r.target);
     try adoptHead(st, refs);
 }
@@ -453,26 +454,9 @@ fn adoptHead(st: *Store, refs: []const Ref) !void {
 }
 
 fn importTree(st: *Store, alloc: std.mem.Allocator, src: anytype, tree_oid: Oid) !void {
-    var seen = Seen.init(alloc);
-    defer seen.deinit();
-
-    const tree_raw = try obtain(st, alloc, src, tree_oid);
-    defer alloc.free(tree_raw);
-    const tree = try object.Tree.decode(alloc, tree_raw);
-    defer object.freeTree(alloc, tree);
-
-    for (tree.entries) |e| {
-        if ((try seen.getOrPut(e.blob.bytes)).found_existing) continue;
-        const blob_raw = try obtain(st, alloc, src, e.blob);
-        defer alloc.free(blob_raw);
-        const blob = try object.Blob.decode(alloc, blob_raw);
-        defer alloc.free(blob.chunks);
-        for (blob.chunks) |c| {
-            if ((try seen.getOrPut(c.bytes)).found_existing) continue;
-            const chunk = try obtain(st, alloc, src, c);
-            alloc.free(chunk);
-        }
-    }
+    var graph = ObjectGraph.init(st, alloc);
+    defer graph.deinit();
+    try graph.walkTree(src, tree_oid, .chunks);
 }
 
 const Payload = union(enum) {
@@ -609,11 +593,6 @@ fn exportPayload(
     defer alloc.free(root_record);
 
     var pathbuf: [96]u8 = undefined;
-    try dest.writeFile(io, .{
-        .sub_path = rootSubPath(id, &pathbuf),
-        .data = root_record,
-    });
-
     const oids = try reachableOf(st, alloc, payload);
     defer alloc.free(oids);
 
@@ -631,6 +610,10 @@ fn exportPayload(
             .data = record,
         });
     }
+    try dest.writeFile(io, .{
+        .sub_path = rootSubPath(id, &pathbuf),
+        .data = root_record,
+    });
 }
 
 fn appendRecord(alloc: std.mem.Allocator, out: *std.ArrayList(u8), payload: []const u8) !void {
@@ -1402,6 +1385,99 @@ test "bundle roundtrips into a fresh store" {
         defer alloc.free(expected);
         try testing.expectEqualSlices(u8, expected, content);
     }
+}
+
+test "directory bundles retain shared child trees and hydrate only the thin HEAD" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var source_dir = testing.tmpDir(.{});
+    defer source_dir.cleanup();
+    var dst_dir = testing.tmpDir(.{});
+    defer dst_dir.cleanup();
+    var state_dir = testing.tmpDir(.{});
+    defer state_dir.cleanup();
+    var source = try Store.init(io, alloc, source_dir.dir);
+    defer source.deinit();
+    var dst = try Store.init(io, alloc, dst_dir.dir);
+    defer dst.deinit();
+    var state_dst = try Store.init(io, alloc, state_dir.dir);
+    defer state_dst.deinit();
+    try dst.setHeadBranch("main");
+
+    const old_content = "only in the older revision";
+    const shared_content = "still present in the head";
+    const old_blob = try source.writeFileContent(old_content);
+    const shared_blob = try source.writeFileContent(shared_content);
+    const leaf = try source.writeDirectory(&.{.{ .name = "content", .mode = .executable, .id = shared_blob }});
+    const old_tree = try source.writeDirectory(&.{
+        .{ .name = "obsolete", .mode = .regular, .id = old_blob },
+        .{ .name = "shared", .mode = null, .id = leaf },
+    });
+    const head_tree = try source.writeDirectory(&.{
+        .{ .name = "copy", .mode = null, .id = leaf },
+        .{ .name = "shared", .mode = null, .id = leaf },
+    });
+    var change: object.Change = .{
+        .tree = old_tree,
+        .parents = &.{},
+        .change_id = @splat(1),
+        .timestamp = 1,
+        .tz_offset_min = 0,
+        .author = "Tester",
+        .message = "older",
+    };
+    const older = try source.writeChange(change);
+    change.tree = head_tree;
+    change.parents = &.{older};
+    change.change_id = @splat(2);
+    const head = try source.writeChange(change);
+    try source.updateRef("main", head);
+    try source.updateRef("older", older);
+
+    const key: ShareKey = @splat(3);
+    const bundle = try buildBundle(&source, alloc, key, &.{ "main", "older" });
+    defer alloc.free(bundle);
+    var opened = try openBundle(alloc, key, bundle);
+    defer opened.deinit(alloc);
+    try testing.expect(opened.holds(leaf));
+    const got = try importOpenedWith(&dst, alloc, &opened, true);
+    defer got.deinit(alloc);
+    try testing.expect((try dst.readRef("main")).eql(head));
+    try testing.expect((try dst.readRef("older")).eql(older));
+    try testing.expect(dst.has(old_blob));
+    try testing.expect(!dst.has(Oid.ofBytes(old_content)));
+    const tree = try dst.readTree(head_tree);
+    defer object.freeTree(alloc, tree);
+    try testing.expectEqual(@as(usize, 2), tree.entries.len);
+    try testing.expectEqualStrings("copy/content", tree.entries[0].path);
+    try testing.expectEqualStrings("shared/content", tree.entries[1].path);
+    try testing.expectEqual(.executable, tree.entries[0].mode);
+    const content = try dst.readFileContent(tree.entries[0].blob);
+    defer alloc.free(content);
+    try testing.expectEqualStrings(shared_content, content);
+
+    const state_bundle = try buildStateBundle(&source, alloc, key, .{ .tree = head_tree });
+    defer alloc.free(state_bundle);
+    var state_opened = try openBundle(alloc, key, state_bundle);
+    defer state_opened.deinit(alloc);
+    const state = try importOpened(&state_dst, alloc, &state_opened);
+    defer state.deinit(alloc);
+    try testing.expect(state.state.tree.eql(head_tree));
+    try testing.expect(state_dst.has(leaf));
+
+    try testing.expect(opened.source.bundle.remove(blindedRaw(opened.nk, leaf)));
+    try state_dst.deleteRaw(leaf);
+    try testing.expectError(Error.BadBundle, importOpenedWith(&state_dst, alloc, &opened, true));
+    try testing.expect(!state_dst.refExists("main"));
+
+    try source.deleteRaw(leaf);
+    try testing.expectError(Store.Error.ObjectNotFound, buildStateBundle(&source, alloc, key, .{ .tree = head_tree }));
+    var export_dir = testing.tmpDir(.{});
+    defer export_dir.cleanup();
+    try testing.expectError(Store.Error.ObjectNotFound, exportStateDir(&source, alloc, io, key, export_dir.dir, .{ .tree = head_tree }));
+    var share_id: [id_len]u8 = undefined;
+    var root_path: [96]u8 = undefined;
+    try testing.expectError(error.FileNotFound, export_dir.dir.access(io, rootSubPath(shareId(key, &share_id), &root_path), .{}));
 }
 
 test "a wrong key cannot open a bundle" {

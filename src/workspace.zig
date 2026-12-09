@@ -9,6 +9,78 @@ const keyring = @import("keyring.zig");
 const seal = @import("seal.zig");
 const lazy = @import("lazy.zig");
 const Oid = oid.Oid;
+const git2 = @import("git2");
+
+fn openGitRepository(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, path: []const u8) !?*git2.git_repository {
+    const absolute = try dir.realPathFileAlloc(io, path, alloc);
+    defer alloc.free(absolute);
+    var repo: ?*git2.git_repository = null;
+    if (git2.git_repository_open_ext(&repo, absolute.ptr, git2.GIT_REPOSITORY_OPEN_NO_SEARCH, null) != 0) return null;
+    return repo;
+}
+
+fn submoduleHead(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, path: []const u8) !?[40]u8 {
+    dir.access(io, ".git", .{}) catch return null;
+    const repo = (try openGitRepository(io, alloc, dir, path)) orelse return null;
+    defer git2.git_repository_free(repo);
+    var id: git2.git_oid = undefined;
+    if (git2.git_reference_name_to_id(&id, repo, "HEAD") != 0) return null;
+    return std.fmt.bytesToHex(id.id[0..20], .lower);
+}
+
+fn openSubmoduleDir(io: std.Io, work_dir: std.Io.Dir, path: []const u8) !union(enum) { opened: std.Io.Dir, missing, blocked } {
+    var dir = work_dir;
+    var owns_dir = false;
+    defer if (owns_dir) dir.close(io);
+    var components = std.mem.splitScalar(u8, path, '/');
+    while (components.next()) |component| {
+        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return error.InvalidPath;
+        const next = dir.openDir(io, component, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return .missing,
+            error.SymLinkLoop, error.NotDir => return .blocked,
+            else => return err,
+        };
+        if (owns_dir) dir.close(io);
+        dir = next;
+        owns_dir = true;
+    }
+    owns_dir = false;
+    return .{ .opened = dir };
+}
+
+const Gitlinks = struct {
+    const Pin = union(enum) { saved: Oid, indexed: [40]u8 };
+    paths: std.StringHashMapUnmanaged(Pin) = .empty,
+    index: ?*git2.git_index = null,
+    git_initialized: bool = false,
+
+    fn load(self: *Gitlinks, store: *Store, work_dir: std.Io.Dir, head_entries: []const object.TreeEntry) !void {
+        const alloc = store.alloc;
+        const io = store.io;
+        for (head_entries) |entry| {
+            if (entry.mode == .gitlink) try self.paths.put(alloc, entry.path, .{ .saved = entry.blob });
+        }
+        const has_git = if (work_dir.access(io, ".git", .{})) |_| true else |_| false;
+        if (!has_git and self.paths.count() == 0) return;
+        if (git2.git_libgit2_init() < 0) return error.GitError;
+        self.git_initialized = true;
+        if (!has_git) return;
+        const repo = (try openGitRepository(io, alloc, work_dir, ".")) orelse return;
+        defer git2.git_repository_free(repo);
+        if (git2.git_repository_index(&self.index, repo) != 0) return;
+        for (0..git2.git_index_entrycount(self.index)) |i| {
+            const entry = git2.git_index_get_byindex(self.index, i);
+            if (entry.*.mode != git2.GIT_FILEMODE_COMMIT or git2.git_index_entry_stage(entry) != 0) continue;
+            try self.paths.put(alloc, std.mem.span(entry.*.path), .{ .indexed = std.fmt.bytesToHex(entry.*.id.id[0..20], .lower) });
+        }
+    }
+
+    fn deinit(self: *Gitlinks, alloc: std.mem.Allocator) void {
+        self.paths.deinit(alloc);
+        if (self.index) |index| git2.git_index_free(index);
+        if (self.git_initialized) _ = git2.git_libgit2_shutdown();
+    }
+};
 
 fn appendFile(
     store: *Store,
@@ -49,6 +121,7 @@ fn scan(
     cache: ?*const idx.Index,
     fresh: ?*idx.Index,
     plan: *const keyring.Plan,
+    head_entries: []const object.TreeEntry,
     comptime persist: bool,
 ) ![]object.TreeEntry {
     const io = store.io;
@@ -58,10 +131,34 @@ fn scan(
     var ignores = try ignore.IgnoreList.loadMerged(alloc, work_dir, io);
     defer ignores.deinit();
 
+    var gitlinks: Gitlinks = .{};
+    defer gitlinks.deinit(alloc);
+    try gitlinks.load(store, work_dir, head_entries);
+
     var entries: std.ArrayList(object.TreeEntry) = .empty;
     errdefer {
         for (entries.items) |e| alloc.free(e.path);
         entries.deinit(alloc);
+    }
+
+    var pins = gitlinks.paths.iterator();
+    while (pins.next()) |item| {
+        const rel_path = item.key_ptr.*;
+        const head = switch (try openSubmoduleDir(io, work_dir, rel_path)) {
+            .opened => |dir| resolve: {
+                defer dir.close(io);
+                break :resolve try submoduleHead(io, alloc, dir, ".");
+            },
+            .missing => if (item.value_ptr.* == .indexed) null else continue,
+            .blocked => continue,
+        };
+        const blob = if (head) |sha| try contentOid(store, &sha) else switch (item.value_ptr.*) {
+            .saved => |saved| saved,
+            .indexed => |sha| try contentOid(store, &sha),
+        };
+        const path = try alloc.dupe(u8, rel_path);
+        errdefer alloc.free(path);
+        try entries.append(alloc, .{ .mode = .gitlink, .path = path, .blob = blob });
     }
 
     var walker = try work_dir.walkSelectively(alloc);
@@ -70,6 +167,7 @@ fn scan(
     while (try walker.next(io)) |entry| {
         switch (entry.kind) {
             .directory => {
+                if (gitlinks.paths.contains(entry.path)) continue;
                 if (ignores.isIgnored(entry.path, true)) continue;
                 if (isNestedRepo(io, work_dir, entry.path)) continue;
                 try walker.enter(io, entry);
@@ -132,21 +230,47 @@ fn freeEntries(alloc: std.mem.Allocator, entries: []object.TreeEntry) void {
 /// creating a change (moment capture) use this instead of `snapshot`.
 /// Free with `freeTreeEntries`.
 pub fn captureEntries(store: *Store, work_dir: std.Io.Dir) ![]object.TreeEntry {
-    var fresh = idx.Index.empty(store.alloc);
-    defer fresh.deinit();
-    return (try captureWithIndex(store, work_dir, &fresh)).entries;
+    return captureEntriesWithDirty(store, work_dir, null);
 }
 
-fn captureWithIndex(store: *Store, work_dir: std.Io.Dir, fresh: *idx.Index) !struct { entries: []object.TreeEntry, saved: bool } {
+pub fn captureEntriesWithDirty(store: *Store, work_dir: std.Io.Dir, dirty: ?*bool) ![]object.TreeEntry {
+    return captureEntriesWithStatus(store, work_dir, dirty, null);
+}
+
+fn captureEntriesWithStatus(store: *Store, work_dir: std.Io.Dir, dirty: ?*bool, status_out: ?*?[]StatusEntry) ![]object.TreeEntry {
+    var fresh = idx.Index.empty(store.alloc);
+    defer fresh.deinit();
+    const head = try readHeadTree(store);
+    defer if (head) |tree| object.freeTree(store.alloc, tree);
+    const before = if (head) |tree| tree.entries else &.{};
+    const captured = try captureWithIndex(store, work_dir, &fresh, before);
+    if (dirty) |out| {
+        var changes: ContentChanges = .{ .before = before, .after = captured };
+        out.* = changes.next() != null;
+    }
+    if (status_out) |out| out.* = compareStatus(store.alloc, before, captured) catch null;
+    return captured;
+}
+
+fn readHeadTree(store: *Store) !?object.Tree {
+    const branch = try store.headBranch();
+    defer store.alloc.free(branch);
+    if (!store.refExists(branch)) return null;
+    const change = try store.readChange(try store.readRef(branch));
+    defer object.freeChange(store.alloc, change);
+    return try store.readTree(change.tree);
+}
+
+fn captureWithIndex(store: *Store, work_dir: std.Io.Dir, fresh: *idx.Index, head_entries: []const object.TreeEntry) ![]object.TreeEntry {
     var cache = try idx.Index.load(store, store.alloc);
     defer cache.deinit();
 
     var plan = try keyring.prepare(store, work_dir);
     defer plan.deinit();
 
-    const entries = try scan(store, work_dir, &cache, fresh, &plan, true);
-    const saved = if (fresh.saveIfChanged(store, &cache)) true else |_| false;
-    return .{ .entries = entries, .saved = saved };
+    const entries = try scan(store, work_dir, &cache, fresh, &plan, head_entries, true);
+    fresh.saveIfChanged(store, &cache) catch {};
+    return entries;
 }
 
 pub fn freeTreeEntries(alloc: std.mem.Allocator, entries: []object.TreeEntry) void {
@@ -156,14 +280,27 @@ pub fn freeTreeEntries(alloc: std.mem.Allocator, entries: []object.TreeEntry) vo
 pub fn captureScratchEntries(store: *Store, work_dir: std.Io.Dir) ![]object.TreeEntry {
     var plan = try keyring.prepare(store, work_dir);
     defer plan.deinit();
-    return scan(store, work_dir, null, null, &plan, false);
+    return scan(store, work_dir, null, null, &plan, &.{}, false);
 }
 
 pub fn snapshot(store: *Store, work_dir: std.Io.Dir, author: []const u8, message: []const u8, timestamp: i64) !Oid {
-    const alloc = store.alloc;
+    return snapshotWithStatus(store, work_dir, author, message, timestamp, null);
+}
 
-    const entries = try captureEntries(store, work_dir);
+pub fn snapshotWithStatus(store: *Store, work_dir: std.Io.Dir, author: []const u8, message: []const u8, timestamp: i64, status_out: ?*?[]StatusEntry) !Oid {
+    const alloc = store.alloc;
+    const publication = try store.lockObjectPublication();
+    defer publication.close(store.io);
+    try store.beginSnapshotWrites();
+    errdefer store.abortSnapshotWrites();
+
+    var changes: ?[]StatusEntry = null;
+    const entries = try captureEntriesWithStatus(store, work_dir, null, if (status_out == null) null else &changes);
     defer freeEntries(alloc, entries);
+    errdefer if (changes) |rows| {
+        for (rows) |row| alloc.free(row.path);
+        alloc.free(rows);
+    };
 
     const tree_oid = try store.writeTree(.{ .entries = entries });
 
@@ -195,7 +332,9 @@ pub fn snapshot(store: *Store, work_dir: std.Io.Dir, author: []const u8, message
         .message = message,
     };
     const change_oid = try store.writeChange(change);
+    try store.finishSnapshotWrites();
     try store.updateRef(branch, change_oid);
+    if (status_out) |out| out.* = changes;
     return change_oid;
 }
 
@@ -220,7 +359,8 @@ pub const ContentChanges = struct {
                 .eq => {
                     self.before = self.before[1..];
                     self.after = self.after[1..];
-                    if (!before.blob.eql(after.blob)) return .{ .entry = after, .kind = .modified };
+                    if (!before.blob.eql(after.blob) or before.mode != after.mode)
+                        return .{ .entry = after, .kind = .modified };
                 },
             }
         }
@@ -262,29 +402,25 @@ pub fn status(store: *Store, work_dir: std.Io.Dir, alloc: std.mem.Allocator) ![]
 }
 
 pub fn statusWithSnapshot(store: *Store, work_dir: std.Io.Dir, alloc: std.mem.Allocator, snapshot_out: ?*StatusSnapshot) ![]StatusEntry {
-    var saved_index: ?idx.Index = null;
-    defer if (saved_index) |*cache| cache.deinit();
-    const work_entries = if (snapshot_out != null) capture_now: {
-        var fresh = idx.Index.empty(store.alloc);
-        errdefer fresh.deinit();
-        const captured = try captureWithIndex(store, work_dir, &fresh);
-        if (captured.saved) saved_index = fresh else fresh.deinit();
-        break :capture_now captured.entries;
-    } else try captureEntries(store, work_dir);
-    defer freeEntries(store.alloc, work_entries);
-
-    var head_tree: ?object.Tree = null;
+    var head_tree = try readHeadTree(store);
     defer if (head_tree) |t| object.freeTree(store.alloc, t);
-
-    const branch = try store.headBranch();
-    defer store.alloc.free(branch);
-    if (store.refExists(branch)) {
-        const change = try store.readChange(try store.readRef(branch));
-        defer object.freeChange(store.alloc, change);
-        head_tree = try store.readTree(change.tree);
-    }
     const head_entries = if (head_tree) |t| t.entries else &.{};
 
+    var fresh = idx.Index.empty(store.alloc);
+    defer fresh.deinit();
+    const work_entries = try captureWithIndex(store, work_dir, &fresh, head_entries);
+    defer freeEntries(store.alloc, work_entries);
+
+    const rows = try compareStatus(alloc, head_entries, work_entries);
+    if (snapshot_out) |out| {
+        out.* = .{ .tree = head_tree, .index = fresh };
+        head_tree = null;
+        fresh = idx.Index.empty(store.alloc);
+    }
+    return rows;
+}
+
+fn compareStatus(alloc: std.mem.Allocator, head_entries: []const object.TreeEntry, work_entries: []const object.TreeEntry) ![]StatusEntry {
     var results: std.ArrayList(StatusEntry) = .empty;
     errdefer {
         for (results.items) |r| alloc.free(r.path);
@@ -307,13 +443,7 @@ pub fn statusWithSnapshot(store: *Store, work_dir: std.Io.Dir, alloc: std.mem.Al
         try statusByPath(alloc, &results, head_entries, work_entries);
     }
 
-    const rows = try results.toOwnedSlice(alloc);
-    if (snapshot_out) |out| {
-        out.* = .{ .tree = head_tree, .index = saved_index };
-        head_tree = null;
-        saved_index = null;
-    }
-    return rows;
+    return results.toOwnedSlice(alloc);
 }
 
 fn orderedPaths(entries: []const object.TreeEntry) bool {
@@ -331,17 +461,17 @@ fn appendStatus(alloc: std.mem.Allocator, results: *std.ArrayList(StatusEntry), 
 }
 
 fn statusByPath(alloc: std.mem.Allocator, results: *std.ArrayList(StatusEntry), head_entries: []const object.TreeEntry, work_entries: []const object.TreeEntry) !void {
-    var head_map = std.StringHashMap(Oid).init(alloc);
+    var head_map = std.StringHashMap(object.TreeEntry).init(alloc);
     defer head_map.deinit();
-    for (head_entries) |e| try head_map.put(e.path, e.blob);
+    for (head_entries) |e| try head_map.put(e.path, e);
 
     var work_map = std.StringHashMap(Oid).init(alloc);
     defer work_map.deinit();
     for (work_entries) |e| try work_map.put(e.path, e.blob);
 
     for (work_entries) |e| {
-        if (head_map.get(e.path)) |head_blob| {
-            if (!head_blob.eql(e.blob)) try appendStatus(alloc, results, e.path, .modified);
+        if (head_map.get(e.path)) |head| {
+            if (head.mode != e.mode or !head.blob.eql(e.blob)) try appendStatus(alloc, results, e.path, .modified);
         } else {
             try appendStatus(alloc, results, e.path, .added);
         }
@@ -356,6 +486,242 @@ pub fn materialize(store: *Store, tree_oid: Oid, dest_dir: std.Io.Dir) !void {
     return checkout(store, dest_dir, null, tree_oid);
 }
 
+pub const FreshCheckoutProgress = struct {
+    context: *anyopaque,
+    update: *const fn (*anyopaque, usize, usize) void,
+};
+
+pub fn materializeFresh(store: *Store, tree_oid: Oid, dest_dir: std.Io.Dir, progress: FreshCheckoutProgress) !void {
+    const io = store.io;
+    const tree = try store.readTree(tree_oid);
+    defer object.freeTree(store.alloc, tree);
+    var includes_sealed = false;
+    for (tree.entries) |entry| {
+        var components = std.mem.splitScalar(u8, entry.path, '/');
+        const first = components.peek() orelse return error.InvalidCheckoutPath;
+        if (std.ascii.eqlIgnoreCase(first, store_mod.dir_name) or std.ascii.eqlIgnoreCase(first, ".git"))
+            return error.InvalidCheckoutPath;
+        while (components.next()) |component| {
+            if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..") or
+                std.mem.indexOfScalar(u8, component, 0) != null) return error.InvalidCheckoutPath;
+        }
+        includes_sealed = includes_sealed or entry.mode == .sealed;
+    }
+    if (includes_sealed) return materialize(store, tree_oid, dest_dir);
+    try checkCaseInsensitivePaths(io, store.alloc, dest_dir, tree.entries);
+
+    progress.update(progress.context, 0, tree.entries.len);
+    {
+        var parents = std.StringHashMap(void).init(store.alloc);
+        defer parents.deinit();
+        for (tree.entries) |entry| try prepareFreshParents(io, dest_dir, &parents, entry.path);
+    }
+
+    const max_workers = 8;
+    const worker_count = @min(max_workers, std.Thread.getCpuCount() catch 1);
+    if (worker_count < 2 or tree.entries.len < 128) {
+        for (tree.entries, 1..) |entry, i| {
+            try writeFreshEntry(store, dest_dir, entry);
+            progress.update(progress.context, i, tree.entries.len);
+        }
+        return;
+    }
+
+    var workers: [max_workers]FreshCheckoutWorker = undefined;
+    var opened: usize = 0;
+    defer for (workers[0..opened]) |*worker| worker.store.deinit();
+    for (workers[0..worker_count]) |*worker| {
+        worker.* = .{ .store = try store.openCheckoutReader(std.heap.smp_allocator) };
+        opened += 1;
+    }
+
+    var schedule: FreshCheckoutSchedule = .{ .entries = tree.entries };
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    var spawned: usize = 0;
+    for (workers[0..worker_count]) |*worker| {
+        group.concurrent(io, FreshCheckoutWorker.run, .{ worker, dest_dir, &schedule }) catch break;
+        spawned += 1;
+    }
+    if (spawned == 0) {
+        for (tree.entries, 1..) |entry, i| {
+            try writeFreshEntry(store, dest_dir, entry);
+            progress.update(progress.context, i, tree.entries.len);
+        }
+        return;
+    }
+    while (true) {
+        const epoch = schedule.epoch.load(.acquire);
+        const done = schedule.done.load(.acquire);
+        progress.update(progress.context, done, tree.entries.len);
+        if (done == tree.entries.len or schedule.failed.load(.acquire)) break;
+        try io.futexWait(u32, &schedule.epoch.raw, epoch);
+    }
+    try group.await(io);
+    for (workers[0..spawned]) |worker| if (worker.failure) |e| return e;
+}
+
+const FreshCheckoutSchedule = struct {
+    entries: []const object.TreeEntry,
+    next: std.atomic.Value(usize) = .init(0),
+    done: std.atomic.Value(usize) = .init(0),
+    epoch: std.atomic.Value(u32) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    fn notify(self: *FreshCheckoutSchedule, io: std.Io) void {
+        _ = self.epoch.fetchAdd(1, .release);
+        io.futexWake(u32, &self.epoch.raw, 1);
+    }
+};
+
+const FreshCheckoutWorker = struct {
+    store: Store,
+    failure: ?anyerror = null,
+
+    fn run(self: *FreshCheckoutWorker, dest_dir: std.Io.Dir, schedule: *FreshCheckoutSchedule) void {
+        const batch_size = 8;
+        const progress_interval = 256;
+        while (!schedule.failed.load(.acquire)) {
+            const start = schedule.next.fetchAdd(batch_size, .monotonic);
+            if (start >= schedule.entries.len) return;
+            const end = @min(start + batch_size, schedule.entries.len);
+            for (schedule.entries[start..end]) |entry| {
+                if (schedule.failed.load(.acquire)) return;
+                writeFreshEntry(&self.store, dest_dir, entry) catch |e| {
+                    self.failure = e;
+                    schedule.failed.store(true, .release);
+                    schedule.notify(self.store.io);
+                    return;
+                };
+            }
+            const old = schedule.done.fetchAdd(end - start, .release);
+            const complete = old + end - start;
+            if (complete == schedule.entries.len or complete / progress_interval != old / progress_interval)
+                schedule.notify(self.store.io);
+        }
+    }
+};
+
+fn prepareFreshParents(io: std.Io, dest_dir: std.Io.Dir, parents: *std.StringHashMap(void), path: []const u8) !void {
+    const parent = std.fs.path.dirnamePosix(path) orelse return;
+    if (parents.contains(parent)) return;
+    try prepareFreshParents(io, dest_dir, parents, parent);
+    try dest_dir.createDir(io, parent, .default_dir);
+    try parents.put(parent, {});
+}
+
+fn checkCaseInsensitivePaths(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, entries: []const object.TreeEntry) !void {
+    const exact = dir.statFile(io, store_mod.dir_name, .{ .follow_symlinks = false }) catch return;
+    const folded = dir.statFile(io, ".SDT", .{ .follow_symlinks = false }) catch return;
+    if (exact.inode == folded.inode) try validateCaseFoldedPaths(alloc, entries);
+}
+
+fn validateCaseFoldedPaths(alloc: std.mem.Allocator, entries: []const object.TreeEntry) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const paths_alloc = arena.allocator();
+    var seen = std.StringHashMap([]const u8).init(alloc);
+    defer seen.deinit();
+    for (entries) |entry| {
+        const folded = try std.ascii.allocLowerString(paths_alloc, entry.path);
+        var path: ?[]const u8 = entry.path;
+        while (path) |name| : (path = std.fs.path.dirnamePosix(name)) {
+            const slot = try seen.getOrPut(folded[0..name.len]);
+            if (slot.found_existing) {
+                if (!std.mem.eql(u8, name, slot.value_ptr.*)) return error.CheckoutPathCollision;
+                break;
+            }
+            slot.value_ptr.* = name;
+        }
+    }
+}
+
+fn writeFreshEntry(store: *Store, dest_dir: std.Io.Dir, entry: object.TreeEntry) !void {
+    const io = store.io;
+    if (entry.mode == .gitlink) return dest_dir.createDir(io, entry.path, .default_dir);
+
+    const raw = try store.readVerifiedRawLocal(entry.blob);
+    defer store.alloc.free(raw);
+    const blob = try object.Blob.decode(store.alloc, raw);
+    defer store.alloc.free(blob.chunks);
+    if (entry.mode == .symlink) {
+        if (blob.chunks.len != 1) return error.InvalidSymlinkTarget;
+        const link = try store.readVerifiedRawLocal(blob.chunks[0]);
+        defer store.alloc.free(link);
+        if (link.len != blob.total_size) return error.InvalidSymlinkTarget;
+        return dest_dir.symLink(io, link, entry.path, .{});
+    }
+
+    const file = try dest_dir.createFile(io, entry.path, .{
+        .exclusive = true,
+        .permissions = if (entry.mode == .executable) .executable_file else .default_file,
+    });
+    defer file.close(io);
+    var total: u64 = 0;
+    for (blob.chunks) |id| {
+        const content = try store.readVerifiedRawLocal(id);
+        defer store.alloc.free(content);
+        if (content.len > blob.total_size - total) return error.InvalidBlobSize;
+        try file.writeStreamingAll(io, content);
+        total += content.len;
+    }
+    if (total != blob.total_size) return error.InvalidBlobSize;
+    if (entry.mode == .executable) try setCheckoutMode(io, dest_dir, entry.path, entry.mode);
+}
+
+test "case-folded checkout rejects colliding names and directory prefixes" {
+    const alloc = std.testing.allocator;
+    const blob = Oid.zero();
+    const upper: object.TreeEntry = .{ .mode = .regular, .path = "Dir/a", .blob = blob };
+    const lower: object.TreeEntry = .{ .mode = .regular, .path = "dir/b", .blob = blob };
+    const neighbor: object.TreeEntry = .{ .mode = .regular, .path = "Dir/b", .blob = blob };
+    try std.testing.expectError(error.CheckoutPathCollision, validateCaseFoldedPaths(alloc, &.{ upper, lower }));
+    try validateCaseFoldedPaths(alloc, &.{ upper, neighbor });
+}
+
+test "fresh native checkout reads packed data and preserves file types" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+    try store.beginImportPack();
+    const content = "standalone file\n";
+    const file_blob = try store.writeFileContent(content);
+    const symlink_blob = try store.writeFileContent("wide/file-000");
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var entries: [131]object.TreeEntry = undefined;
+    entries[0] = .{ .mode = .symlink, .path = "alias", .blob = symlink_blob };
+    entries[1] = .{ .mode = .gitlink, .path = "external", .blob = file_blob };
+    for (entries[2..], 0..) |*entry, i| {
+        entry.* = .{
+            .mode = if (i == 0) .executable else .regular,
+            .path = try std.fmt.allocPrint(arena.allocator(), "wide/file-{d:0>3}", .{i}),
+            .blob = file_blob,
+        };
+    }
+    const tree = try store.writeTree(.{ .entries = &entries });
+    try store.finishImportPack();
+
+    var completed: usize = 0;
+    try materializeFresh(&store, tree, tmp.dir, .{ .context = &completed, .update = (struct {
+        fn update(context: *anyopaque, done: usize, _: usize) void {
+            const observed: *usize = @ptrCast(@alignCast(context));
+            observed.* = done;
+        }
+    }).update });
+    try std.testing.expectEqual(entries.len, completed);
+    const stat = try tmp.dir.statFile(io, "wide/file-000", .{});
+    if (std.Io.File.Permissions.has_executable_bit) try std.testing.expect(stat.permissions.toMode() & 0o100 != 0);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(content, try tmp.dir.readFile(io, "alias", &buf));
+    const external = try tmp.dir.openDir(io, "external", .{});
+    external.close(io);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, ".git", .{}));
+}
+
 /// Move `dest_dir` from `from_tree` to `to_tree`: drop every path the old tree
 /// tracked and the new one does not, prune the directories that leaves empty,
 /// then write the new tree's files.
@@ -364,30 +730,73 @@ pub fn materialize(store: *Store, tree_oid: Oid, dest_dir: std.Io.Dir) !void {
 /// files survive a checkout. Passing `null` for `from_tree` deletes nothing,
 /// which is what filling a fresh directory wants.
 pub fn checkout(store: *Store, dest_dir: std.Io.Dir, from_tree: ?Oid, to_tree: Oid) !void {
+    return checkoutImpl(store, dest_dir, from_tree, to_tree, false);
+}
+
+pub fn checkoutForSwitch(store: *Store, dest_dir: std.Io.Dir, from_tree: ?Oid, to_tree: Oid) !void {
+    if (from_tree) |from| if (from.eql(to_tree)) return;
+    return checkoutImpl(store, dest_dir, from_tree, to_tree, true);
+}
+
+fn checkoutImpl(store: *Store, dest_dir: std.Io.Dir, from_tree: ?Oid, to_tree: Oid, comptime switching: bool) !void {
     const io = store.io;
     const alloc = store.alloc;
 
     const target = try store.readTree(to_tree);
     defer object.freeTree(alloc, target);
+    if (switching) try checkCaseInsensitivePaths(io, alloc, dest_dir, target.entries);
     try lazy.ensureEntries(store, target.entries);
 
     var previous: ?object.Tree = null;
     defer if (previous) |p| object.freeTree(alloc, p);
     if (from_tree) |f| {
-        if (!f.eql(to_tree)) previous = store.readTree(f) catch null;
+        if (!f.eql(to_tree)) previous = if (switching) try store.readTree(f) else store.readTree(f) catch null;
     }
 
-    var want = std.StringHashMap(void).init(alloc);
+    var want = std.StringHashMap(object.Mode).init(alloc);
     defer want.deinit();
+    var old = std.StringHashMap(object.TreeEntry).init(alloc);
+    defer old.deinit();
 
+    if (switching) {
+        const files = if (previous) |p| p.entries else &.{};
+        try old.ensureTotalCapacity(@intCast(files.len));
+        for (files) |e| old.putAssumeCapacity(e.path, e);
+        for (target.entries) |e| {
+            if (sameCheckoutEntry(old.get(e.path), e)) continue;
+            try checkSwitchPath(io, alloc, dest_dir, &old, e);
+        }
+    }
     if (previous) |p| {
         try want.ensureTotalCapacity(@intCast(target.entries.len));
-        for (target.entries) |e| want.putAssumeCapacity(e.path, {});
+        for (target.entries) |e| want.putAssumeCapacity(e.path, e.mode);
+        if (switching) for (p.entries) |e| {
+            if (!want.contains(e.path) and e.mode != .sealed) {
+                _ = try checkSwitchParents(io, dest_dir, &old, e.path, false);
+            }
+        };
         for (p.entries) |e| {
-            if (want.contains(e.path)) continue;
+            if (want.get(e.path)) |mode| {
+                if (e.mode == .gitlink and mode != .gitlink) dest_dir.deleteDir(io, e.path) catch {};
+                continue;
+            }
             if (e.mode == .sealed) continue;
+            if (e.mode == .gitlink) {
+                dest_dir.deleteDir(io, e.path) catch {};
+                continue;
+            }
             dest_dir.deleteFile(io, e.path) catch {};
         }
+        if (switching) for (p.entries) |e| {
+            if (!want.contains(e.path)) {
+                var parent = std.fs.path.dirnamePosix(e.path);
+                while (parent) |dir| : (parent = std.fs.path.dirnamePosix(dir)) {
+                    const mode = want.get(dir) orelse continue;
+                    if (mode != .gitlink) pruneEmptyDirs(io, dest_dir, e.path, &want, dir);
+                    break;
+                }
+            }
+        };
     }
 
     var key: ?seal.RepoKey = null;
@@ -396,6 +805,25 @@ pub fn checkout(store: *Store, dest_dir: std.Io.Dir, from_tree: ?Oid, to_tree: O
     var cached: ?struct { blob: Oid, data: []u8 } = null;
     defer if (cached) |entry| alloc.free(entry.data);
     for (target.entries) |e| {
+        if (switching) {
+            const before = old.get(e.path);
+            if (sameCheckoutEntry(before, e)) continue;
+            if (before) |entry| {
+                if (isRegularMode(entry.mode) and isRegularMode(e.mode) and entry.blob.eql(e.blob)) {
+                    if (try statSwitchPath(io, dest_dir, e.path)) |stat| {
+                        if (stat.kind == .file and stat.nlink <= 1) {
+                            try setCheckoutMode(io, dest_dir, e.path, e.mode);
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (e.mode != .gitlink) dest_dir.deleteDir(io, e.path) catch {};
+        }
+        if (e.mode == .gitlink) {
+            try checkoutGitlink(io, dest_dir, e.path);
+            continue;
+        }
         if (e.mode == .sealed) {
             if (!key_loaded) {
                 key_loaded = true;
@@ -423,18 +851,106 @@ pub fn checkout(store: *Store, dest_dir: std.Io.Dir, from_tree: ?Oid, to_tree: O
             try checkoutLink(io, dest_dir, e.path, cached.?.data);
             continue;
         }
-        const file: std.Io.Dir.WriteFileOptions = .{ .sub_path = e.path, .data = cached.?.data };
+        const file: std.Io.Dir.WriteFileOptions = .{
+            .sub_path = e.path,
+            .data = cached.?.data,
+            .flags = .{ .permissions = if (e.mode == .executable) .executable_file else .default_file },
+        };
         writeCheckoutFile(io, dest_dir, file) catch |err| {
             if (err != error.FileNotFound or parent == null) return err;
             try dest_dir.createDirPath(io, parent.?);
             try writeCheckoutFile(io, dest_dir, file);
         };
+        if (e.mode == .executable or (switching and e.mode == .regular and
+            (if (old.get(e.path)) |before| before.mode == .executable else false)))
+            try setCheckoutMode(io, dest_dir, e.path, e.mode);
     }
 
     if (previous) |p| for (p.entries) |e| {
         if (want.contains(e.path)) continue;
-        pruneEmptyDirs(io, dest_dir, e.path);
+        pruneEmptyDirs(io, dest_dir, e.path, &want, null);
     };
+}
+
+fn sameCheckoutEntry(before: ?object.TreeEntry, after: object.TreeEntry) bool {
+    const old = before orelse return false;
+    return old.mode == after.mode and old.blob.eql(after.blob);
+}
+
+fn isRegularMode(mode: object.Mode) bool {
+    return mode == .regular or mode == .executable;
+}
+
+fn setCheckoutMode(io: std.Io, dir: std.Io.Dir, path: []const u8, mode: object.Mode) !void {
+    if (!std.Io.File.Permissions.has_executable_bit) return;
+    const file = try dir.openFile(io, path, .{ .follow_symlinks = false });
+    defer file.close(io);
+    const existing = (try file.stat(io)).permissions.toMode();
+    const desired = if (mode == .executable)
+        existing | ((existing & 0o444) >> 2) | 0o100
+    else
+        existing & ~@as(@TypeOf(existing), 0o111);
+    if (desired != existing) try file.setPermissions(io, .fromMode(desired));
+}
+
+fn statSwitchPath(io: std.Io, dir: std.Io.Dir, path: []const u8) !?std.Io.File.Stat {
+    return dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => null,
+        else => return err,
+    };
+}
+
+fn checkSwitchParents(io: std.Io, dir: std.Io.Dir, old: *const std.StringHashMap(object.TreeEntry), path: []const u8, replacing: bool) !bool {
+    var start: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, path, start, '/')) |end| {
+        const p = path[0..end];
+        start = end + 1;
+        const stat = (try statSwitchPath(io, dir, p)) orelse return false;
+        if (stat.kind == .directory) {
+            if (replacing and (if (old.get(p)) |entry| entry.mode == .gitlink else false)) return error.CheckoutWouldOverwriteUntracked;
+            continue;
+        }
+        const tracked = old.get(p) orelse return error.CheckoutWouldOverwriteUntracked;
+        if (!replacing or tracked.mode == .sealed or tracked.mode == .gitlink) return error.CheckoutWouldOverwriteUntracked;
+        return true;
+    }
+    return false;
+}
+
+fn checkSwitchPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, old: *const std.StringHashMap(object.TreeEntry), entry: object.TreeEntry) !void {
+    if (try checkSwitchParents(io, dir, old, entry.path, true)) return;
+    const stat = (try statSwitchPath(io, dir, entry.path)) orelse return;
+    if (stat.kind != .directory) {
+        if (!old.contains(entry.path)) return error.CheckoutWouldOverwriteUntracked;
+        return;
+    }
+    if (entry.mode == .gitlink and (if (old.get(entry.path)) |tracked| tracked.mode == .gitlink else false)) return;
+
+    const existing = try dir.openDir(io, entry.path, .{ .iterate = true, .follow_symlinks = false });
+    defer existing.close(io);
+    var walker = try existing.walk(alloc);
+    defer walker.deinit();
+    while (try walker.next(io)) |item| {
+        if (item.kind == .directory) {
+            const child = try item.dir.openDir(io, item.basename, .{ .iterate = true, .follow_symlinks = false });
+            defer child.close(io);
+            var children = child.iterate();
+            if (try children.next(io) == null) return error.CheckoutWouldOverwriteUntracked;
+            continue;
+        }
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buffer, "{s}/{s}", .{ entry.path, item.path });
+        const tracked = old.get(path) orelse return error.CheckoutWouldOverwriteUntracked;
+        if (tracked.mode == .sealed or tracked.mode == .gitlink) return error.CheckoutWouldOverwriteUntracked;
+    }
+}
+
+pub fn checkoutGitlink(io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
+    if (dir.statFile(io, path, .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind == .directory) return;
+        try dir.deleteFile(io, path);
+    } else |err| if (err != error.FileNotFound) return err;
+    try dir.createDirPath(io, path);
 }
 
 fn checkoutLink(io: std.Io, dest_dir: std.Io.Dir, path: []const u8, target: []const u8) !void {
@@ -462,7 +978,7 @@ fn checkoutLink(io: std.Io, dest_dir: std.Io.Dir, path: []const u8, target: []co
 
 fn writeCheckoutFile(io: std.Io, dest_dir: std.Io.Dir, options: std.Io.Dir.WriteFileOptions) !void {
     if (dest_dir.statFile(io, options.sub_path, .{ .follow_symlinks = false })) |stat| {
-        if (stat.kind == .sym_link) {
+        if (stat.kind == .sym_link or (stat.kind == .file and stat.nlink > 1)) {
             var file = try dest_dir.createFileAtomic(io, options.sub_path, .{ .replace = true, .permissions = options.flags.permissions });
             defer file.deinit(io);
             try file.file.writeStreamingAll(io, options.data);
@@ -489,10 +1005,12 @@ fn writeUnsealed(store: *Store, dest_dir: std.Io.Dir, e: object.TreeEntry, k: se
     });
 }
 
-fn pruneEmptyDirs(io: std.Io, dest_dir: std.Io.Dir, rel_path: []const u8) void {
+fn pruneEmptyDirs(io: std.Io, dest_dir: std.Io.Dir, rel_path: []const u8, want: *const std.StringHashMap(object.Mode), stop_after: ?[]const u8) void {
     var dir = std.fs.path.dirnamePosix(rel_path);
     while (dir) |d| : (dir = std.fs.path.dirnamePosix(d)) {
+        if (want.get(d)) |mode| if (mode == .gitlink) return;
         dest_dir.deleteDir(io, d) catch return;
+        if (stop_after) |stop| if (std.mem.eql(u8, d, stop)) return;
     }
 }
 
@@ -513,6 +1031,7 @@ pub fn restoreFile(store: *Store, work_dir: std.Io.Dir, rel_path: []const u8) !v
 
     for (tree.entries) |e| {
         if (std.mem.eql(u8, e.path, rel_path)) {
+            if (e.mode == .gitlink) return checkoutGitlink(io, work_dir, rel_path);
             try lazy.ensureEntries(store, &[_]object.TreeEntry{e});
             if (e.mode == .sealed) {
                 const k = (try keyring.currentKey(store, work_dir)) orelse return seal.Error.NotAMember;
@@ -537,6 +1056,134 @@ const testing = std.testing;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "native snapshots preserve staged and checked-out submodule commits" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+
+    try testing.expect(git2.git_libgit2_init() > 0);
+    defer _ = git2.git_libgit2_shutdown();
+    const absolute = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(absolute);
+    var repo: ?*git2.git_repository = null;
+    try testing.expectEqual(0, git2.git_repository_init(&repo, absolute.ptr, 0));
+    defer git2.git_repository_free(repo);
+    var index: ?*git2.git_index = null;
+    try testing.expectEqual(0, git2.git_repository_index(&index, repo));
+    defer git2.git_index_free(index);
+    var entry = std.mem.zeroes(git2.git_index_entry);
+    entry.mode = git2.GIT_FILEMODE_COMMIT;
+    entry.path = "vendor/dep";
+    const indexed_sha = "1234567890abcdef1234567890abcdef12345678";
+    try testing.expectEqual(0, git2.git_oid_fromstr(&entry.id, indexed_sha));
+    try testing.expectEqual(0, git2.git_index_add(index, &entry));
+    try testing.expectEqual(0, git2.git_index_write(index));
+
+    const initial = try snapshot(&store, tmp.dir, "Author", "Indexed dependency", 1);
+    const initial_change = try store.readChange(initial);
+    defer object.freeChange(alloc, initial_change);
+    const initial_tree = try store.readTree(initial_change.tree);
+    defer object.freeTree(alloc, initial_tree);
+    try testing.expectEqual(1, initial_tree.entries.len);
+    try testing.expectEqual(object.Mode.gitlink, initial_tree.entries[0].mode);
+    try testing.expectEqualStrings("vendor/dep", initial_tree.entries[0].path);
+    const initial_content = try store.readFileContent(initial_tree.entries[0].blob);
+    defer alloc.free(initial_content);
+    try testing.expectEqualStrings(indexed_sha, initial_content);
+
+    try materialize(&store, initial_change.tree, tmp.dir);
+    var child: ?*git2.git_repository = null;
+    const child_path = try tmp.dir.realPathFileAlloc(io, "vendor/dep", alloc);
+    defer alloc.free(child_path);
+    try testing.expectEqual(0, git2.git_repository_init(&child, child_path.ptr, 0));
+    defer git2.git_repository_free(child);
+    var child_index: ?*git2.git_index = null;
+    try testing.expectEqual(0, git2.git_repository_index(&child_index, child));
+    defer git2.git_index_free(child_index);
+    var child_tree_id: git2.git_oid = undefined;
+    try testing.expectEqual(0, git2.git_index_write_tree(&child_tree_id, child_index));
+    var child_tree: ?*git2.git_tree = null;
+    try testing.expectEqual(0, git2.git_tree_lookup(&child_tree, child, &child_tree_id));
+    defer git2.git_tree_free(child_tree);
+    var signature: ?*git2.git_signature = null;
+    try testing.expectEqual(0, git2.git_signature_new(&signature, "Author", "author@example.com", 1, 0));
+    defer git2.git_signature_free(signature);
+    var child_commit: git2.git_oid = undefined;
+    try testing.expectEqual(0, git2.git_commit_create(&child_commit, child, "HEAD", signature, signature, null, "Child commit", child_tree, 0, null));
+    try tmp.dir.writeFile(io, .{ .sub_path = "vendor/dep/local", .data = "outside the parent snapshot" });
+
+    const updated = try captureEntries(&store, tmp.dir);
+    defer freeEntries(alloc, updated);
+    try testing.expectEqual(1, updated.len);
+    try testing.expectEqual(object.Mode.gitlink, updated[0].mode);
+    const updated_content = try store.readFileContent(updated[0].blob);
+    defer alloc.free(updated_content);
+    const expected = std.fmt.bytesToHex(child_commit.id[0..20], .lower);
+    try testing.expectEqualStrings(&expected, updated_content);
+
+    var native = testing.tmpDir(.{});
+    defer native.cleanup();
+    try materialize(&store, initial_change.tree, native.dir);
+    const recaptured = try captureEntries(&store, native.dir);
+    defer freeEntries(alloc, recaptured);
+    try testing.expectEqual(1, recaptured.len);
+    try testing.expectEqual(object.Mode.gitlink, recaptured[0].mode);
+    try testing.expect(recaptured[0].blob.eql(initial_tree.entries[0].blob));
+}
+
+test "snapshot batches new native objects before publishing a readable ref" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+    var reader = try Store.open(io, alloc, tmp.dir);
+    defer reader.deinit();
+
+    try tmp.dir.createDir(io, "work", .default_dir);
+    const work = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+    defer work.close(io);
+    try work.writeFile(io, .{ .sub_path = "seed", .data = "small native save" });
+    const seed = try snapshot(&store, work, "Test <t@example.com>", "small", 1);
+    const before = try reader.packedIds();
+    defer alloc.free(before);
+    try testing.expectEqual(@as(usize, 0), before.len);
+
+    for (0..40) |i| {
+        var path_buffer: [32]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buffer, "file-{d:0>2}", .{i});
+        try work.writeFile(io, .{ .sub_path = path, .data = path });
+    }
+    var reported: ?[]StatusEntry = null;
+    const tip = try snapshotWithStatus(&store, work, "Test <t@example.com>", "large", 2, &reported);
+    const changes = reported orelse return error.TestUnexpectedResult;
+    defer {
+        for (changes) |change| alloc.free(change.path);
+        alloc.free(changes);
+    }
+    try testing.expectEqual(@as(usize, 40), changes.len);
+    for (changes) |change| try testing.expectEqual(ChangeKind.added, change.kind);
+    try testing.expectEqual(tip, try reader.readRef("main"));
+    const change = try reader.readChange(tip);
+    defer object.freeChange(alloc, change);
+    try testing.expectEqualSlices(Oid, &.{seed}, change.parents);
+    const tree = try reader.readTree(change.tree);
+    defer object.freeTree(alloc, tree);
+    try testing.expectEqual(@as(usize, 41), tree.entries.len);
+    for (tree.entries[0..40]) |entry| {
+        const content = try reader.readFileContent(entry.blob);
+        defer alloc.free(content);
+        try testing.expectEqualStrings(entry.path, content);
+    }
+    const packed_ids = try reader.packedIds();
+    defer alloc.free(packed_ids);
+    try testing.expect(packed_ids.len > 60);
+}
 
 test "snapshot, status, materialize" {
     const io = std.testing.io;

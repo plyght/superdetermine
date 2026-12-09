@@ -171,6 +171,7 @@ pub const HelloFrame = struct {
     /// True when this end opens the session as the author.
     writer: bool,
     thin: bool = false,
+    directories: bool = false,
 };
 
 /// One branch tip as it crosses the wire.
@@ -276,6 +277,7 @@ pub fn encode(alloc: std.mem.Allocator, msg: Message) ![]u8 {
             try body.bytes(f.scope);
             try body.byte(@intFromBool(f.writer));
             try body.byte(@intFromBool(f.thin));
+            if (f.directories) try body.byte(1);
         },
         .inventory => |f| {
             try body.putU32(@intCast(f.refs.len));
@@ -395,12 +397,14 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) !Message {
             const flag = (try body.slice(1))[0];
             if (flag > 1) return Error.BadFrame;
             const thin = if (body.remaining() > 0) (try body.slice(1))[0] == 1 else false;
+            const directories = if (body.remaining() > 0) (try body.slice(1))[0] == 1 else false;
             return .{ .hello = .{
                 .version = version,
                 .peer = peer,
                 .scope = scope,
                 .writer = flag == 1,
                 .thin = thin,
+                .directories = directories,
             } };
         },
         .inventory => {
@@ -968,6 +972,7 @@ test "a hello frame round trips" {
             .peer = "nico@studio",
             .scope = "",
             .writer = writer,
+            .directories = writer,
         } });
         defer alloc.free(enc);
         const dec = try decode(alloc, enc);
@@ -976,6 +981,7 @@ test "a hello frame round trips" {
         try testing.expectEqualStrings("nico@studio", dec.hello.peer);
         try testing.expectEqualStrings("", dec.hello.scope);
         try testing.expectEqual(writer, dec.hello.writer);
+        try testing.expectEqual(writer, dec.hello.directories);
     }
 }
 

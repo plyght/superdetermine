@@ -4,6 +4,7 @@ const object = @import("object.zig");
 const applog = @import("applog.zig");
 const opdag = @import("opdag.zig");
 const checks = @import("checks.zig");
+const branches = @import("branches.zig");
 const Store = @import("store.zig").Store;
 const Oid = oid.Oid;
 
@@ -212,13 +213,9 @@ fn applyOp(store: *Store, op: OpRecord, target: Oid, work_dir: ?std.Io.Dir) !voi
 
 pub fn applyRef(store: *Store, branch: []const u8, target: Oid) !void {
     if (target.isZero()) {
-        var buf: [256]u8 = undefined;
-        const p = try std.fmt.bufPrint(&buf, "refs/heads/{s}", .{branch});
-        store.root.deleteFile(store.io, p) catch |e| switch (e) {
-            error.FileNotFound => {},
-            else => return e,
-        };
+        try branches.removeRef(store, branch);
     } else {
+        try branches.prepareRefPath(store, branch);
         try store.updateRef(branch, target);
     }
 }

@@ -193,6 +193,18 @@ fn isSymlink(e: ?object.TreeEntry) bool {
     return if (e) |x| x.mode == .symlink else false;
 }
 
+fn isGitlink(e: ?object.TreeEntry) bool {
+    return if (e) |x| x.mode == .gitlink else false;
+}
+
+fn entriesEqual(a: ?object.TreeEntry, b: ?object.TreeEntry) bool {
+    if (a) |entry| {
+        const other = b orelse return false;
+        return entry.mode == other.mode and entry.blob.eql(other.blob);
+    }
+    return b == null;
+}
+
 const ReusedResolution = union(enum) {
     miss,
     resolved: ?Oid,
@@ -237,6 +249,13 @@ pub fn resolveEntry(
     sset: superpose.Settings,
     superposed: *usize,
 ) !?object.TreeEntry {
+    if (isGitlink(base) or isGitlink(ours) or isGitlink(theirs)) {
+        if (entriesEqual(ours, theirs) or entriesEqual(theirs, base)) return ours;
+        if (entriesEqual(ours, base)) return theirs;
+        try conflicts.append(alloc, try alloc.dupe(u8, path));
+        return theirs orelse ours;
+    }
+
     const fb = blobOf(base);
     const ob = blobOf(ours);
     const tb = blobOf(theirs);
@@ -816,6 +835,7 @@ fn isMarkerLine(line: []const u8, ch: u8) bool {
 /// growing with history, and losing it costs one slow status.
 pub const CleanBlobs = struct {
     const file = "marker-clean";
+    const magic = "\x00SDTMC\x01";
     const State = enum { pending, retained, added };
 
     blobs: std.AutoHashMapUnmanaged([Oid.len]u8, State) = .empty,
@@ -828,6 +848,16 @@ pub const CleanBlobs = struct {
         var self: CleanBlobs = .{ .alloc = alloc };
         const data = store.root.readFileAlloc(store.io, file, alloc, .unlimited) catch return self;
         defer alloc.free(data);
+        if (std.mem.startsWith(u8, data, magic)) {
+            const records = data[magic.len..];
+            if (records.len % Oid.len != 0) return self;
+            const count = std.math.cast(u32, records.len / Oid.len) orelse return self;
+            self.blobs.ensureTotalCapacity(alloc, count) catch return self;
+            for (0..count) |i| self.blobs.putAssumeCapacity(records[i * Oid.len ..][0..Oid.len].*, .pending);
+            self.pending = self.blobs.count();
+            self.loaded = self.pending == count;
+            return self;
+        }
         var lines = std.mem.splitScalar(u8, data, '\n');
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
@@ -836,7 +866,6 @@ pub const CleanBlobs = struct {
             self.blobs.put(alloc, o.bytes, .pending) catch break;
         }
         self.pending = self.blobs.count();
-        self.loaded = data.len == @as(usize, self.pending) * (Oid.len * 2 + 1);
         return self;
     }
 
@@ -871,16 +900,14 @@ pub const CleanBlobs = struct {
 
     pub fn save(self: *CleanBlobs, store: *Store) void {
         if (self.loaded and self.pending == 0 and !self.added) return;
-        var out: std.ArrayList(u8) = .empty;
+        const count = self.blobs.count() - self.pending;
+        var out = std.ArrayList(u8).initCapacity(self.alloc, magic.len + @as(usize, count) * Oid.len) catch return;
         defer out.deinit(self.alloc);
+        out.appendSliceAssumeCapacity(magic);
         var it = self.blobs.iterator();
         while (it.next()) |item| {
             if (item.value_ptr.* == .pending) continue;
-            const o = Oid{ .bytes = item.key_ptr.* };
-            var hex: [Oid.len * 2]u8 = undefined;
-            _ = o.toHex(&hex);
-            out.appendSlice(self.alloc, &hex) catch return;
-            out.append(self.alloc, '\n') catch return;
+            out.appendSliceAssumeCapacity(item.key_ptr);
         }
         store.writeFileAtomic(file, out.items) catch {};
     }
@@ -894,6 +921,34 @@ pub fn hasConflictMarkers(data: []const u8) bool {
         if (isMarkerLine(l, '=')) return true;
     }
     return false;
+}
+
+test "clean blob cache upgrades legacy records and discards unseen entries" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.init(io, t.allocator, tmp.dir);
+    defer store.deinit();
+    const old = Oid.ofBytes("retained");
+    const unused = Oid.ofBytes("unused");
+    var old_hex: [Oid.len * 2]u8 = undefined;
+    var unused_hex: [Oid.len * 2]u8 = undefined;
+    var text: [Oid.len * 4 + 2]u8 = undefined;
+    try store.writeFileAtomic(CleanBlobs.file, try std.fmt.bufPrint(&text, "{s}\n{s}\n", .{ old.toHex(&old_hex), unused.toHex(&unused_hex) }));
+    var clean = CleanBlobs.load(&store, t.allocator);
+    defer clean.deinit();
+    try t.expect(clean.keepKnownClean(old));
+    clean.save(&store);
+
+    var bytes: [CleanBlobs.magic.len + Oid.len + 1]u8 = undefined;
+    const binary = try store.root.readFile(io, CleanBlobs.file, &bytes);
+    try t.expectEqualSlices(u8, CleanBlobs.magic, binary[0..CleanBlobs.magic.len]);
+    try t.expectEqualSlices(u8, &old.bytes, binary[CleanBlobs.magic.len..]);
+    var reopened = CleanBlobs.load(&store, t.allocator);
+    defer reopened.deinit();
+    try t.expect(reopened.keepKnownClean(old));
+    try t.expect(!reopened.keepKnownClean(unused));
 }
 
 pub fn markResolved(store: *Store, alloc: std.mem.Allocator, work_dir: std.Io.Dir, path: []const u8) !void {

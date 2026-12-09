@@ -77,7 +77,51 @@ pub fn syncFile(io: std.Io, file: std.Io.File, barrier: Barrier) !void {
 
 pub const packed_magic = "\x00sdtobj\x01";
 const packed_header_len = packed_magic.len + 1 + 8;
+const native_pack = @import("native_pack.zig");
 const compress_threshold = 256;
+const tree_blocks_method = 2;
+const tree_block_tag = "\x00sdt-tree-block\x01";
+const tree_block_config: cdc.Config = .{ .min_size = 4 * 1024, .avg_size = 8 * 1024, .max_size = 32 * 1024 };
+const tree_block_threshold = 256 * 1024;
+const snapshot_pack_start = 16;
+const snapshot_pack_entries = 16 * 1024;
+const snapshot_pack_bytes = 128 * 1024 * 1024;
+pub const object_publication_lock = "object-publication.lock";
+
+const DeflateCompressor = opaque {};
+const DeflateDecompressor = opaque {};
+extern "c" fn libdeflate_alloc_compressor(level: c_int) ?*DeflateCompressor;
+extern "c" fn libdeflate_free_compressor(compressor: *DeflateCompressor) void;
+extern "c" fn libdeflate_zlib_compress(compressor: *DeflateCompressor, source: [*]const u8, source_len: usize, destination: [*]u8, destination_len: usize) usize;
+extern "c" fn libdeflate_alloc_decompressor() ?*DeflateDecompressor;
+extern "c" fn libdeflate_free_decompressor(decompressor: *DeflateDecompressor) void;
+extern "c" fn libdeflate_zlib_decompress_ex(decompressor: *DeflateDecompressor, source: [*]const u8, source_len: usize, destination: [*]u8, destination_len: usize, actual_source_len: *usize, actual_destination_len: *usize) c_int;
+
+pub const PackCompressor = struct {
+    handle: *DeflateCompressor,
+    level: c_int,
+
+    pub fn init(level: c_int) !PackCompressor {
+        return .{ .handle = libdeflate_alloc_compressor(level) orelse return error.OutOfMemory, .level = level };
+    }
+
+    pub fn deinit(self: PackCompressor) void {
+        libdeflate_free_compressor(self.handle);
+    }
+
+    pub fn worthRecompressing(self: PackCompressor, bytes: []const u8) bool {
+        if (bytes.len < 64 * 1024) return true;
+        const samples = 4;
+        const sample_len = 2048;
+        var output: [sample_len - packed_header_len]u8 = undefined;
+        for (0..samples) |i| {
+            const start = (bytes.len - sample_len) * i / (samples - 1);
+            const sample = bytes[start..][0..sample_len];
+            if (libdeflate_zlib_compress(self.handle, sample.ptr, sample.len, &output, output.len) != 0) return true;
+        }
+        return false;
+    }
+};
 
 pub const Store = struct {
     io: std.Io,
@@ -87,6 +131,12 @@ pub const Store = struct {
     durability: Durability = .strict,
     compress: ?bool = null,
     thin: bool = false,
+    pack_reader: ?native_pack.Reader = null,
+    pack_read_view: ?native_pack.ReadView = null,
+    pack_writer: ?native_pack.Writer = null,
+    snapshot_loose_remaining: ?usize = null,
+    compressor: ?PackCompressor = null,
+    decompressor: ?*DeflateDecompressor = null,
 
     pub const Error = error{
         NotARepo,
@@ -177,7 +227,7 @@ pub const Store = struct {
         try syncFile(self.io, file, barrier);
     }
 
-    fn compressesObjects(self: *Store) bool {
+    pub fn compressesObjects(self: *Store) bool {
         if (self.compress) |c| return c;
         var on = true;
         if (config.get(self, self.alloc, "store.compress")) |maybe| {
@@ -193,22 +243,34 @@ pub const Store = struct {
     }
 
     fn packForDisk(self: *Store, content: []const u8) !?[]u8 {
-        const alloc = self.alloc;
-        if (content.len >= compress_threshold and self.compressesObjects()) {
-            var out = try std.Io.Writer.Allocating.initCapacity(alloc, packed_header_len + content.len / 2 + 64);
-            defer out.deinit();
-            try out.writer.writeAll(packed_magic);
-            try out.writer.writeByte(1);
-            var len_bytes: [8]u8 = undefined;
-            std.mem.writeInt(u64, &len_bytes, content.len, .little);
-            try out.writer.writeAll(&len_bytes);
-            const window = try alloc.alloc(u8, std.compress.flate.max_window_len);
-            defer alloc.free(window);
-            var comp = try std.compress.flate.Compress.init(&out.writer, window, .zlib, .default);
-            try comp.writer.writeAll(content);
-            try comp.finish();
-            if (out.written().len < content.len) return try out.toOwnedSlice();
+        const level: c_int = if (self.pack_writer == null) 6 else 3;
+        const enabled = content.len >= compress_threshold and self.compressesObjects();
+        if (enabled) {
+            if (self.compressor) |old| {
+                if (old.level != level) {
+                    old.deinit();
+                    self.compressor = null;
+                }
+            }
+            if (self.compressor == null) self.compressor = try PackCompressor.init(level);
         }
+        return packForDiskWith(self.alloc, content, if (enabled) self.compressor else null);
+    }
+
+    pub fn packForDiskWith(alloc: std.mem.Allocator, content: []const u8, compressor: ?PackCompressor) !?[]u8 {
+        if (content.len >= compress_threshold) if (compressor) |codec| {
+            const out = try alloc.alloc(u8, content.len - 1);
+            errdefer alloc.free(out);
+            const payload = out[packed_header_len..];
+            const compressed_len = libdeflate_zlib_compress(codec.handle, content.ptr, content.len, payload.ptr, payload.len);
+            if (compressed_len != 0) {
+                @memcpy(out[0..packed_magic.len], packed_magic);
+                out[packed_magic.len] = 1;
+                std.mem.writeInt(u64, out[packed_magic.len + 1 ..][0..8], content.len, .little);
+                return try alloc.realloc(out, packed_header_len + compressed_len);
+            }
+            alloc.free(out);
+        };
         if (!std.mem.startsWith(u8, content, packed_magic)) return null;
         const buf = try alloc.alloc(u8, packed_header_len + content.len);
         @memcpy(buf[0..packed_magic.len], packed_magic);
@@ -221,7 +283,7 @@ pub const Store = struct {
     fn unpackFromDisk(self: *Store, raw: []const u8) !?[]u8 {
         if (raw.len < packed_header_len or !std.mem.startsWith(u8, raw, packed_magic)) return null;
         const method = raw[packed_magic.len];
-        const raw_len: usize = @intCast(std.mem.readInt(u64, raw[packed_magic.len + 1 ..][0..8], .little));
+        const raw_len = std.math.cast(usize, std.mem.readInt(u64, raw[packed_magic.len + 1 ..][0..8], .little)) orelse return Error.CorruptObject;
         const payload = raw[packed_header_len..];
         switch (method) {
             0 => {
@@ -229,19 +291,70 @@ pub const Store = struct {
                 return try self.alloc.dupe(u8, payload);
             },
             1 => {
-                var source = std.Io.Reader.fixed(payload);
-                const window = try self.alloc.alloc(u8, std.compress.flate.max_window_len);
-                defer self.alloc.free(window);
-                var inflate = std.compress.flate.Decompress.init(&source, .zlib, window);
-                const data = inflate.reader.readAlloc(self.alloc, raw_len) catch return Error.CorruptObject;
+                if (self.decompressor == null) self.decompressor = libdeflate_alloc_decompressor() orelse return error.OutOfMemory;
+                const data = try self.alloc.alloc(u8, raw_len);
                 errdefer self.alloc.free(data);
-                var probe: [1]u8 = undefined;
-                const extra = inflate.reader.readSliceShort(&probe) catch return Error.CorruptObject;
-                if (extra != 0) return Error.CorruptObject;
+                var source_len: usize = undefined;
+                var decoded_len: usize = undefined;
+                const result = libdeflate_zlib_decompress_ex(self.decompressor.?, payload.ptr, payload.len, data.ptr, data.len, &source_len, &decoded_len);
+                if (result != 0 or decoded_len != raw_len or source_len != payload.len) return Error.CorruptObject;
                 return data;
             },
             else => return Error.CorruptObject,
         }
+    }
+
+    fn isPackedTree(raw: []const u8) bool {
+        return raw.len >= packed_header_len and std.mem.startsWith(u8, raw, packed_magic) and raw[packed_magic.len] == tree_blocks_method;
+    }
+
+    pub fn hasPackedTree(self: *Store, id: Oid) bool {
+        var path_buf: [80]u8 = undefined;
+        var header: [packed_header_len]u8 = undefined;
+        const data = self.root.readFile(self.io, objectPath(id, &path_buf), &header) catch {
+            return self.packs().hasPrefix(id, packed_magic ++ &[_]u8{tree_blocks_method}) catch false;
+        };
+        return isPackedTree(data);
+    }
+
+    fn unpackObject(self: *Store, raw: []const u8, storage_ids: ?*std.ArrayList(Oid), source: anytype) !?[]u8 {
+        if (!isPackedTree(raw)) return self.unpackFromDisk(raw);
+
+        const ids = raw[packed_header_len..];
+        const len = std.math.cast(usize, std.mem.readInt(u64, raw[packed_magic.len + 1 ..][0..8], .little)) orelse return Error.CorruptObject;
+        if (ids.len == 0 or ids.len % Oid.len != 0 or len < tree_block_threshold) return Error.CorruptObject;
+        const count = ids.len / Oid.len;
+        if (count < 1 + (len - 1) / tree_block_config.max_size or
+            count - 1 > len / tree_block_config.min_size) return Error.CorruptObject;
+
+        const data = try self.alloc.alloc(u8, len);
+        errdefer self.alloc.free(data);
+        const prior_count = if (storage_ids) |list| list.items.len else 0;
+        errdefer if (storage_ids) |list| list.shrinkRetainingCapacity(prior_count);
+        var offset: usize = 0;
+        for (0..count) |i| {
+            const id: Oid = .{ .bytes = ids[i * Oid.len ..][0..Oid.len].* };
+            const encoded = (if (@TypeOf(source) == void) self.readStoredObject(id) else source.readStored(id)) catch |e| switch (e) {
+                Error.ObjectNotFound => return Error.CorruptObject,
+                else => return e,
+            };
+            defer if (@TypeOf(source) == void) self.alloc.free(encoded);
+            if (isPackedTree(encoded)) return Error.CorruptObject;
+            if (encoded.len >= packed_header_len and std.mem.startsWith(u8, encoded, packed_magic) and
+                std.mem.readInt(u64, encoded[packed_magic.len + 1 ..][0..8], .little) > tree_block_tag.len + tree_block_config.max_size)
+                return Error.CorruptObject;
+            const unpacked = try self.unpackFromDisk(encoded);
+            defer if (unpacked) |bytes| self.alloc.free(bytes);
+            const block = unpacked orelse encoded;
+            if (!std.mem.startsWith(u8, block, tree_block_tag) or !Oid.ofBytes(block).eql(id)) return Error.CorruptObject;
+            const payload = block[tree_block_tag.len..];
+            if (payload.len == 0 or payload.len > tree_block_config.max_size or payload.len > data.len - offset) return Error.CorruptObject;
+            @memcpy(data[offset..][0..payload.len], payload);
+            offset += payload.len;
+            if (storage_ids) |list| try list.append(self.alloc, id);
+        }
+        if (offset != data.len or data[0] != @backingInt(object.Kind.tree)) return Error.CorruptObject;
+        return data;
     }
 
     fn loadGear(io: std.Io, root: std.Io.Dir) cdc.GearTable {
@@ -283,6 +396,11 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        if (self.compressor) |compressor| compressor.deinit();
+        if (self.decompressor) |decompressor| libdeflate_free_decompressor(decompressor);
+        if (self.pack_writer) |*writer| writer.deinit();
+        if (self.pack_read_view) |view| view.deinit();
+        if (self.pack_reader) |*reader| reader.deinit();
         self.root.close(self.io);
     }
 
@@ -296,10 +414,129 @@ pub const Store = struct {
     }
 
     pub fn has(self: *Store, o: Oid) bool {
+        if (self.hasKnownObject(o)) return true;
+        const reader = self.packs();
+        if (!(reader.refresh(.changed) catch false)) return false;
+        return reader.contains(o) catch false;
+    }
+
+    fn hasKnownObject(self: *Store, o: Oid) bool {
+        if (self.pack_writer) |*writer| if (writer.contains(o)) return true;
+        if (self.pack_read_view) |view| if (view.contains(o)) return true;
+        if (self.pack_reader) |*reader| {
+            if (reader.contains(o) catch false) return true;
+            return self.hasLocalObject(o);
+        }
+        if (self.hasLocalObject(o)) return true;
+        return self.packs().contains(o) catch false;
+    }
+
+    fn hasLocalObject(self: *Store, o: Oid) bool {
         var buf: [80]u8 = undefined;
         const p = objectPath(o, &buf);
         self.root.access(self.io, p, .{}) catch return false;
         return true;
+    }
+
+    fn packs(self: *Store) *native_pack.Reader {
+        if (self.pack_reader == null) self.pack_reader = native_pack.Reader.init(self.alloc, self.io, self.root);
+        return &self.pack_reader.?;
+    }
+
+    pub fn openCheckoutReader(self: *Store, alloc: std.mem.Allocator) !Store {
+        const view = try self.packs().view();
+        errdefer view.deinit();
+        const root = try self.root.openDir(self.io, ".", .{});
+        return .{ .io = self.io, .alloc = alloc, .root = root, .pack_read_view = view };
+    }
+
+    pub fn packedIds(self: *Store) ![]Oid {
+        var ids: std.ArrayList(Oid) = .empty;
+        errdefer ids.deinit(self.alloc);
+        const reader = self.packs();
+        _ = try reader.refresh(.force);
+        try reader.appendIds(&ids);
+        return ids.toOwnedSlice(self.alloc);
+    }
+
+    pub fn lockObjectPublication(self: *Store) !std.Io.File {
+        const lock = try self.root.createFile(self.io, object_publication_lock, .{ .truncate = false, .lock = .exclusive });
+        errdefer lock.close(self.io);
+        try native_pack.clearSnapshotTemps(self.io, self.root);
+        return lock;
+    }
+
+    pub fn beginSnapshotWrites(self: *Store) !void {
+        if (self.pack_writer != null or self.snapshot_loose_remaining != null) return error.ImportPackInProgress;
+        _ = try self.packs().refresh(.force);
+        self.snapshot_loose_remaining = snapshot_pack_start;
+    }
+
+    pub fn abortSnapshotWrites(self: *Store) void {
+        self.abortImportPack();
+        self.snapshot_loose_remaining = null;
+    }
+
+    pub fn finishSnapshotWrites(self: *Store) !void {
+        if (self.pack_writer != null) try self.finishImportPack();
+        self.snapshot_loose_remaining = null;
+    }
+
+    fn prepareSnapshotWrite(self: *Store) !void {
+        if (self.snapshot_loose_remaining == null) return;
+        const remaining = &self.snapshot_loose_remaining.?;
+        if (self.pack_writer) |*writer| {
+            if (writer.objectCount() < snapshot_pack_entries and writer.storedBytes() < snapshot_pack_bytes) return;
+            try self.finishImportPack();
+        }
+        if (remaining.* != 0) {
+            remaining.* -= 1;
+            return;
+        }
+        self.pack_writer = try native_pack.Writer.initSnapshot(self.alloc, self.io, self.root);
+    }
+
+    pub fn beginImportPack(self: *Store) !void {
+        if (self.pack_writer != null) return error.ImportPackInProgress;
+        self.pack_writer = try native_pack.Writer.init(self.alloc, self.io, self.root);
+    }
+
+    pub fn abortImportPack(self: *Store) void {
+        if (self.pack_writer) |*writer| writer.deinit();
+        self.pack_writer = null;
+    }
+
+    pub fn finishImportPack(self: *Store) !void {
+        if (self.pack_writer) |*writer| try writer.finish();
+        self.abortImportPack();
+        if (self.pack_reader) |*reader| reader.invalidate();
+    }
+
+    pub fn compactPacks(self: *Store, retained: anytype, dry_run: bool) !native_pack.Stats {
+        if (dry_run) return native_pack.measure(self.alloc, self.io, self.root, retained);
+        if (self.pack_reader) |*reader| reader.invalidate();
+        return native_pack.compact(self.alloc, self.io, self.root, retained);
+    }
+
+    pub fn canWriteImportedDirect(self: *Store) bool {
+        if (self.pack_writer == null) return false;
+        const objects = self.root.openDir(self.io, "objects", .{ .iterate = true }) catch return false;
+        defer objects.close(self.io);
+        var object_entries = objects.iterate();
+        if ((object_entries.next(self.io) catch return false) != null) return false;
+
+        const packs_dir = self.root.openDir(self.io, native_pack.dir_name, .{ .iterate = true, .follow_symlinks = false }) catch return false;
+        defer packs_dir.close(self.io);
+        var pack_entries = packs_dir.iterate();
+        while (pack_entries.next(self.io) catch return false) |entry| {
+            if (native_pack.isPackName(entry.name)) return false;
+        }
+        return true;
+    }
+
+    pub fn writeImportedObject(self: *Store, id: Oid, stored: []const u8, direct: bool) !void {
+        if (direct) if (self.pack_writer) |*writer| return writer.put(id, stored);
+        if (!self.hasKnownObject(id)) try self.writeObject(id, stored, stored, null);
     }
 
     /// Store raw content under its BLAKE3 address. Idempotent. Returns the Oid.
@@ -315,7 +552,7 @@ pub const Store = struct {
     }
 
     fn writeRawAt(self: *Store, o: Oid, content: []const u8) !void {
-        if (!self.has(o)) try self.writeObject(o, content, null, null);
+        if (!self.hasKnownObject(o)) try self.writeObject(o, content, null, null);
     }
 
     const ObjectShard = struct {
@@ -324,6 +561,12 @@ pub const Store = struct {
     };
 
     fn writeObject(self: *Store, o: Oid, content: []const u8, encoded: ?[]const u8, cached: ?*?ObjectShard) !void {
+        try self.prepareSnapshotWrite();
+        if (self.pack_writer) |*writer| {
+            const encoded_owned = if (encoded == null) try self.packForDisk(content) else null;
+            defer if (encoded_owned) |bytes| self.alloc.free(bytes);
+            return writer.put(o, encoded orelse encoded_owned orelse content);
+        }
         var buf: [80]u8 = undefined;
         var shardbuf: [32]u8 = undefined;
         var hex: [Oid.len * 2]u8 = undefined;
@@ -390,37 +633,88 @@ pub const Store = struct {
 
     fn copyRawLocalCached(self: *Store, from: *Store, o: Oid, cached: ?*?ObjectShard) !?usize {
         if (self.has(o)) return null;
-        const raw = from.readStoredObject(o) catch return null;
+        const raw = from.readStoredObject(o) catch |err| switch (err) {
+            Error.ObjectNotFound => return null,
+            else => return err,
+        };
         defer from.alloc.free(raw);
-        const unpacked = from.unpackFromDisk(raw) catch return null;
+        const unpacked = from.unpackObject(raw, null, {}) catch return null;
         defer if (unpacked) |data| from.alloc.free(data);
         const content = unpacked orelse raw;
         const actual = Oid.ofBytes(content);
-        const reuse_encoded = unpacked != null and raw.len < content.len and self.compressesObjects();
+        const packed_tree = isPackedTree(raw);
+        const reuse_encoded = !packed_tree and unpacked != null and raw.len < content.len and self.compressesObjects();
         if (actual.eql(o) or !self.has(actual)) {
-            try self.writeObject(actual, content, if (reuse_encoded) raw else null, cached);
+            if (packed_tree and self.compressesObjects()) {
+                try self.writeTreeBlocks(actual, content, cached);
+            } else {
+                try self.writeObject(actual, content, if (reuse_encoded) raw else null, cached);
+            }
         }
         return content.len;
     }
 
+    const LocatedObject = struct { bytes: []u8, from_pack: bool = true };
+
+    fn readLocatedObject(self: *Store, o: Oid) !LocatedObject {
+        if (self.pack_writer) |*writer| if (try writer.lookup(o)) |bytes| return .{ .bytes = bytes };
+        if (self.pack_read_view) |view| {
+            if (try view.lookup(self.alloc, o)) |bytes| return .{ .bytes = bytes };
+            if (self.pack_reader) |*reader| if (try reader.lookup(o)) |bytes| return .{ .bytes = bytes };
+        } else {
+            if (try self.packs().lookup(o)) |bytes| return .{ .bytes = bytes };
+        }
+        const loose = self.readLooseObject(o) catch {
+            const reader = self.packs();
+            _ = try reader.refresh(.force);
+            if (try reader.lookup(o)) |bytes| return .{ .bytes = bytes };
+            return Error.ObjectNotFound;
+        };
+        return .{ .bytes = loose, .from_pack = false };
+    }
+
     fn readStoredObject(self: *Store, o: Oid) ![]u8 {
+        return (try self.readLocatedObject(o)).bytes;
+    }
+
+    fn readLooseObject(self: *Store, o: Oid) ![]u8 {
         var buf: [80]u8 = undefined;
         const p = objectPath(o, &buf);
         return self.root.readFileAlloc(self.io, p, self.alloc, .unlimited) catch Error.ObjectNotFound;
     }
 
     pub fn readRawLocal(self: *Store, o: Oid) ![]u8 {
-        const raw = try self.readStoredObject(o);
+        return self.readLocalObject(o, null, false);
+    }
+
+    pub fn readRawLocalWithStorage(self: *Store, o: Oid, storage_ids: *std.ArrayList(Oid)) ![]u8 {
+        return self.readLocalObject(o, storage_ids, false);
+    }
+
+    pub fn readVerifiedRawLocal(self: *Store, o: Oid) ![]u8 {
+        return self.readLocalObject(o, null, true);
+    }
+
+    fn readLocalObject(self: *Store, o: Oid, storage_ids: ?*std.ArrayList(Oid), verify_loose: bool) ![]u8 {
+        const located = try self.readLocatedObject(o);
+        const raw = located.bytes;
         errdefer self.alloc.free(raw);
-        if (try self.unpackFromDisk(raw)) |unpacked| {
+        const prior_count = if (storage_ids) |list| list.items.len else 0;
+        if (try self.unpackObject(raw, storage_ids, {})) |unpacked| {
+            if ((verify_loose or located.from_pack or isPackedTree(raw)) and !Oid.ofBytes(unpacked).eql(o)) {
+                self.alloc.free(unpacked);
+                if (storage_ids) |list| list.shrinkRetainingCapacity(prior_count);
+                return Error.CorruptObject;
+            }
             self.alloc.free(raw);
             return unpacked;
         }
+        if ((verify_loose or located.from_pack) and !Oid.ofBytes(raw).eql(o)) return Error.CorruptObject;
         return raw;
     }
 
     pub fn importStoredRaw(self: *Store, stored: []const u8) !usize {
-        const unpacked = try self.unpackFromDisk(stored);
+        const unpacked = try self.unpackObject(stored, null, {});
         defer if (unpacked) |raw| self.alloc.free(raw);
         const content = unpacked orelse stored;
         _ = try self.writeRaw(content);
@@ -428,7 +722,11 @@ pub const Store = struct {
     }
 
     pub fn decodeStoredRaw(self: *Store, stored: []const u8) ![]u8 {
-        return (try self.unpackFromDisk(stored)) orelse self.alloc.dupe(u8, stored);
+        return (try self.unpackObject(stored, null, {})) orelse self.alloc.dupe(u8, stored);
+    }
+
+    pub fn decodeStoredRawWith(self: *Store, stored: []const u8, source: anytype) ![]u8 {
+        return (try self.unpackObject(stored, null, source)) orelse self.alloc.dupe(u8, stored);
     }
 
     /// Read raw content by Oid. Caller frees. Errors `ObjectNotFound`.
@@ -446,7 +744,7 @@ pub const Store = struct {
     pub fn sizeOnDisk(self: *Store, o: Oid) ?u64 {
         var buf: [80]u8 = undefined;
         const p = objectPath(o, &buf);
-        const st = self.root.statFile(self.io, p, .{}) catch return null;
+        const st = self.root.statFile(self.io, p, .{}) catch return self.packs().size(o) catch null;
         return st.size;
     }
 
@@ -465,6 +763,10 @@ pub const Store = struct {
     /// Returns the Blob Oid. Unchanged regions of a re-stored file dedup for free.
     pub fn writeFileContent(self: *Store, data: []const u8) !Oid {
         return self.fileContentOid(data, true);
+    }
+
+    pub fn gitChunkGear(self: *Store) *const cdc.GearTable {
+        return self.gearTable();
     }
 
     pub fn hashFileContent(self: *Store, data: []const u8) !Oid {
@@ -550,27 +852,86 @@ pub const Store = struct {
         defer self.alloc.free(blob.chunks);
         if (self.thin) try lazy.ensureChunks(self, blob.chunks, null);
         if (blob.chunks.len == 1) return self.readRaw(blob.chunks[0]);
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.alloc);
+        const size = std.math.cast(usize, blob.total_size) orelse return Error.CorruptObject;
+        const out = try self.alloc.alloc(u8, size);
+        errdefer self.alloc.free(out);
+        var offset: usize = 0;
         for (blob.chunks) |co| {
             const chunk = try self.readRaw(co);
             defer self.alloc.free(chunk);
-            try out.appendSlice(self.alloc, chunk);
+            if (chunk.len > out.len - offset) return Error.CorruptObject;
+            @memcpy(out[offset..][0..chunk.len], chunk);
+            offset += chunk.len;
         }
-        return out.toOwnedSlice(self.alloc);
+        if (offset != out.len) return Error.CorruptObject;
+        return out;
     }
 
     pub fn writeTree(self: *Store, tree: object.Tree) !Oid {
         const enc = try tree.encode(self.alloc);
         defer self.alloc.free(enc);
-        return self.writeRaw(enc);
+        return self.writeImportedTreeBytes(enc);
+    }
+
+    pub fn writeImportedTree(self: *Store, tree: object.Tree) !Oid {
+        return self.writeTree(tree);
+    }
+
+    pub fn writeImportedTreeBytes(self: *Store, enc: []const u8) !Oid {
+        if (enc.len < tree_block_threshold or !self.compressesObjects()) return self.writeRaw(enc);
+        const id = Oid.ofBytes(enc);
+        if (!self.hasKnownObject(id)) try self.writeTreeBlocks(id, enc, null);
+        return id;
+    }
+
+    fn writeTreeBlocks(self: *Store, id: Oid, enc: []const u8, cached: ?*?ObjectShard) !void {
+        var manifest: std.ArrayList(u8) = .empty;
+        defer manifest.deinit(self.alloc);
+        try manifest.appendSlice(self.alloc, packed_magic);
+        try manifest.append(self.alloc, tree_blocks_method);
+        var len_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_bytes, enc.len, .little);
+        try manifest.appendSlice(self.alloc, &len_bytes);
+
+        var block: [tree_block_tag.len + tree_block_config.max_size]u8 = undefined;
+        @memcpy(block[0..tree_block_tag.len], tree_block_tag);
+        var chunks = cdc.Chunker.init(enc, tree_block_config);
+        while (chunks.next()) |chunk| {
+            const part = block[0 .. tree_block_tag.len + chunk.len];
+            @memcpy(part[tree_block_tag.len..], enc[chunk.offset..][0..chunk.len]);
+            const block_id = try self.writeRaw(part);
+            try manifest.appendSlice(self.alloc, &block_id.bytes);
+        }
+        try self.writeObject(id, enc, manifest.items, cached);
+    }
+
+    pub fn writeDirectory(self: *Store, entries: []const object.Directory.Entry) !Oid {
+        const encoded = try object.Directory.encode(self.alloc, entries);
+        defer self.alloc.free(encoded);
+        return self.writeRaw(encoded);
     }
 
     pub fn readTree(self: *Store, o: Oid) !object.Tree {
         const enc = try self.readRaw(o);
         defer self.alloc.free(enc);
+        return self.decodeTree(o, enc);
+    }
+
+    pub fn decodeTree(self: *Store, o: Oid, enc: []const u8) !object.Tree {
+        if (object.Directory.isEncoding(enc)) {
+            if (!Oid.ofBytes(enc).eql(o)) return Error.CorruptObject;
+            return object.Directory.flatten(self.alloc, enc, DirectoryLoader{ .store = self });
+        }
         return object.Tree.decode(self.alloc, enc);
     }
+
+    const DirectoryLoader = struct {
+        store: *Store,
+
+        pub fn readDirectory(self: DirectoryLoader, id: Oid) ![]u8 {
+            return self.store.readRaw(id);
+        }
+    };
 
     pub fn writeChange(self: *Store, change: object.Change) !Oid {
         const enc = try change.encode(self.alloc);
@@ -648,8 +1009,8 @@ pub const Store = struct {
     pub fn refExists(self: *Store, name: []const u8) bool {
         var buf: [256]u8 = undefined;
         const p = std.fmt.bufPrint(&buf, "refs/heads/{s}", .{name}) catch return false;
-        self.root.access(self.io, p, .{}) catch return false;
-        return true;
+        const stat = self.root.statFile(self.io, p, .{}) catch return false;
+        return stat.kind == .file;
     }
 };
 
@@ -659,6 +1020,87 @@ const testing = std.testing;
 
 fn tmpStore(io: std.Io, alloc: std.mem.Allocator, td: *std.Io.Dir) !Store {
     return Store.init(io, alloc, td.*);
+}
+
+test "native pack readers see newly published refs and keep existing checkout views" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var writer = try tmpStore(io, alloc, &tmp.dir);
+    defer writer.deinit();
+    var reader = try Store.open(io, alloc, tmp.dir);
+    defer reader.deinit();
+    var observer = try Store.open(io, alloc, tmp.dir);
+    defer observer.deinit();
+
+    const first = Oid.ofBytes("initial packed object");
+    try testing.expect(!reader.has(first));
+    try testing.expect(!observer.has(first));
+    try writer.beginImportPack();
+    try testing.expectEqual(first, try writer.writeRaw("initial packed object"));
+    try testing.expect(!reader.has(first));
+    try writer.finishImportPack();
+    try writer.updateRef("main", first);
+    try testing.expect(reader.has(try reader.readRef("main")));
+    const initial = try observer.readRaw(try observer.readRef("main"));
+    defer alloc.free(initial);
+    try testing.expectEqualStrings("initial packed object", initial);
+
+    var view = try reader.openCheckoutReader(alloc);
+    defer view.deinit();
+    try writer.beginImportPack();
+    const second = try writer.writeRaw("next packed object");
+    try writer.finishImportPack();
+    try writer.updateRef("main", second);
+    const next = try reader.readRaw(try reader.readRef("main"));
+    defer alloc.free(next);
+    try testing.expectEqualStrings("next packed object", next);
+    reader.packs().invalidate();
+    const first_from_view = try view.readRaw(first);
+    defer alloc.free(first_from_view);
+    try testing.expectEqualStrings("initial packed object", first_from_view);
+    const second_from_view = try view.readRaw(second);
+    defer alloc.free(second_from_view);
+    try testing.expectEqualStrings("next packed object", second_from_view);
+}
+
+test "native pack snapshot rotation keeps each packed object once" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try tmpStore(io, alloc, &tmp.dir);
+    defer store.deinit();
+    try store.root.createDir(io, "packs", .default_dir);
+    const abandoned = "packs/snp-" ++ repeat("1", 32).*;
+    const other_writer = "packs/tmp-" ++ repeat("2", 32).*;
+    try store.root.writeFile(io, .{ .sub_path = abandoned, .data = "partial snapshot" });
+    try store.root.writeFile(io, .{ .sub_path = other_writer, .data = "unrelated writer" });
+    const lock = try store.lockObjectPublication();
+    defer lock.close(io);
+    try testing.expectError(error.FileNotFound, store.root.access(io, abandoned, .{}));
+    try store.root.access(io, other_writer, .{});
+    try store.beginSnapshotWrites();
+    errdefer store.abortSnapshotWrites();
+
+    var bytes: [8]u8 = undefined;
+    for (0..snapshot_pack_start + snapshot_pack_entries + 1) |i| {
+        std.mem.writeInt(u64, &bytes, i, .little);
+        _ = try store.writeRaw(&bytes);
+    }
+    std.mem.writeInt(u64, &bytes, snapshot_pack_start, .little);
+    const first_packed = try store.writeRaw(&bytes);
+    try store.finishSnapshotWrites();
+
+    const packed_ids = try store.packedIds();
+    defer alloc.free(packed_ids);
+    try testing.expectEqual(snapshot_pack_entries + 1, packed_ids.len);
+    var count: usize = 0;
+    for (packed_ids) |id| {
+        if (id.eql(first_packed)) count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), count);
 }
 
 test "discover keeps the nearest repo and closes the directories it opens" {

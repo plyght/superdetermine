@@ -169,6 +169,10 @@ fn applyPartial(
     for (target) |e| {
         if (!selected(paths, e.path)) continue;
         try want.put(e.path, e.blob);
+        if (e.mode == .gitlink) {
+            try workspace.checkoutGitlink(io, work_dir, e.path);
+            continue;
+        }
         if (std.fs.path.dirnamePosix(e.path)) |dir| work_dir.createDirPath(io, dir) catch {};
         const data = try store.readFileContent(e.blob);
         defer alloc.free(data);
@@ -180,7 +184,11 @@ fn applyPartial(
     for (current) |e| {
         if (!selected(paths, e.path)) continue;
         if (want.contains(e.path)) continue;
-        work_dir.deleteFile(io, e.path) catch {};
+        if (e.mode == .gitlink) {
+            work_dir.deleteDir(io, e.path) catch {};
+        } else {
+            work_dir.deleteFile(io, e.path) catch {};
+        }
     }
 }
 

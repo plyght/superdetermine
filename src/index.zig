@@ -104,6 +104,10 @@ pub const Index = struct {
         return e.blob;
     }
 
+    pub fn observed(self: *const Index, path: []const u8) ?Entry {
+        return self.map.get(path);
+    }
+
     /// Record the current stat + blob for `path`, duplicating the key.
     pub fn put(self: *Index, path: []const u8, st: std.Io.File.Stat, blob: Oid) !void {
         try self.set(path, .{

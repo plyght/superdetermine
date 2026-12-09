@@ -32,6 +32,10 @@
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
     .dependencies = .{
+        .libdeflate = .{
+            .url = "git+https://github.com/ebiggers/libdeflate#92e6a0db9fa848d742f9eb286c92afc60f2c3dda",
+            .hash = "N-V-__8AAEaRCwCsYb_rSsH72Pb6DNFQLSjdRzTFOVsJWcoB",
+        },
         .libgit2 = .{
             .url = "git+https://github.com/allyourcodebase/libgit2#5dde0198ab06957bc3367a1c7158a2007a0efbae",
             .hash = "libgit2-1.0.0+1.9.0-uizqTdn9AADHbRkXInOZeG8urdf69XCpUgvdKVt_e3Vf",

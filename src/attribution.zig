@@ -79,7 +79,13 @@ fn unescape(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
 /// Append one per-file attribution record, in time independent of log length.
 pub fn record(store: *Store, change: Oid, entry: FileEntry) !void {
     const alloc = store.alloc;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendRecord(alloc, &out, change, entry);
+    try applog.append(store, "attribution", out.items);
+}
 
+fn appendRecord(alloc: std.mem.Allocator, out: *std.ArrayList(u8), change: Oid, entry: FileEntry) !void {
     const path_esc = try escape(alloc, entry.path);
     defer alloc.free(path_esc);
     const agent_esc = try escape(alloc, entry.agent);
@@ -92,8 +98,6 @@ pub fn record(store: *Store, change: Oid, entry: FileEntry) !void {
     var hex: [Oid.len * 2]u8 = undefined;
     _ = change.toHex(&hex);
 
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(alloc);
     try out.print(alloc, "{s} {d} {s} {s} {s}\t{s}\t{s}\t{s}\n", .{
         &hex,
         entry.timestamp_ms,
@@ -104,8 +108,6 @@ pub fn record(store: *Store, change: Oid, entry: FileEntry) !void {
         session_esc,
         prompt_esc,
     });
-
-    try applog.append(store, "attribution", out.items);
 }
 
 const Parsed = struct { change: [Oid.len * 2]u8, entry: FileEntry };
@@ -260,6 +262,8 @@ pub fn autoAttribute(store: *Store, work_dir: std.Io.Dir, change: Oid, changed: 
     const events = agentscan.scan(alloc, io, repo_trim, since_ms) catch return;
     defer agentscan.freeEvents(alloc, events);
 
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(alloc);
     for (changed) |entry| {
         // Deleted files have no content to hash or match — skip.
         if (entry.kind == .deleted) continue;
@@ -271,36 +275,46 @@ pub fn autoAttribute(store: *Store, work_dir: std.Io.Dir, change: Oid, changed: 
         defer alloc.free(content);
         const hash = Oid.ofBytes(content);
 
-        if (bestMatch(events, repo_trim, abs, hash)) |m| {
+        var owned_session: ?[]u8 = null;
+        defer if (owned_session) |session| alloc.free(session);
+        const result: FileEntry = if (bestMatch(events, repo_trim, abs, hash)) |m| matched: {
             const ev = events[m.idx];
             // A subagent shares its parent's session id, so qualify it with the
             // agent id to keep subagent edits distinguishable.
-            const session = if (ev.agent_id.len == 0)
+            owned_session = if (ev.agent_id.len == 0)
                 alloc.dupe(u8, ev.session) catch continue
             else
                 std.fmt.allocPrint(alloc, "{s}/{s}", .{ ev.session, ev.agent_id }) catch continue;
-            defer alloc.free(session);
-            record(store, change, .{
+            break :matched .{
                 .kind = .agent,
                 .confidence = m.conf,
                 .agent = ev.agent,
-                .session = session,
+                .session = owned_session.?,
                 .prompt = ev.prompt,
                 .path = entry.path,
                 .timestamp_ms = ev.timestamp_ms,
-            }) catch {};
-        } else {
-            record(store, change, .{
-                .kind = .human,
-                .confidence = .none,
-                .agent = "",
-                .session = "",
-                .prompt = "",
-                .path = entry.path,
-                .timestamp_ms = now_ms,
-            }) catch {};
+            };
+        } else .{
+            .kind = .human,
+            .confidence = .none,
+            .agent = "",
+            .session = "",
+            .prompt = "",
+            .path = entry.path,
+            .timestamp_ms = now_ms,
+        };
+
+        const before = pending.items.len;
+        appendRecord(alloc, &pending, change, result) catch {
+            pending.shrinkRetainingCapacity(before);
+            continue;
+        };
+        if (pending.items.len >= 256 * 1024) {
+            applog.append(store, "attribution", pending.items) catch {};
+            pending.clearRetainingCapacity();
         }
     }
+    applog.append(store, "attribution", pending.items) catch {};
 }
 
 // --- tests ---

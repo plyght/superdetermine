@@ -1,4 +1,5 @@
 const std = @import("std");
+const cdc = @import("cdc.zig");
 const repeat = @import("repeat.zig").repeat;
 const oid = @import("oid.zig");
 const object = @import("object.zig");
@@ -12,6 +13,7 @@ const apricot = @import("apricot");
 const facade = apricot.git_facade;
 const contract = apricot.adapter;
 const Store = @import("store.zig").Store;
+const PackCompressor = @import("store.zig").PackCompressor;
 const Oid = oid.Oid;
 
 const c = @import("git2");
@@ -211,6 +213,7 @@ pub const Phase = enum {
     receiving,
     resolving,
     checking_out,
+    indexing,
     importing,
     exporting,
     packing,
@@ -221,6 +224,7 @@ pub const Phase = enum {
             .receiving => "receiving objects",
             .resolving => "resolving deltas",
             .checking_out => "checking out",
+            .indexing => "indexing file content",
             .importing => "importing history",
             .exporting => "mirroring history",
             .packing => "packing objects",
@@ -233,6 +237,7 @@ pub const Phase = enum {
             .receiving => "received",
             .resolving => "resolved",
             .checking_out => "checked out",
+            .indexing => "indexed",
             .importing => "imported",
             .exporting => "mirrored",
             .packing => "packed",
@@ -245,6 +250,7 @@ pub const Phase = enum {
             .receiving => "objects",
             .resolving => "deltas",
             .checking_out => "files",
+            .indexing => "Git blobs",
             .importing => "changes",
             .exporting => "files",
             .packing => "objects",
@@ -484,7 +490,7 @@ const Gitmap = struct {
         return self.git_to_gr.get(git_oid.id[0..20].*);
     }
 
-    fn lookupGit(self: *Gitmap, gr: Oid) ?c.git_oid {
+    fn lookupGit(self: *const Gitmap, gr: Oid) ?c.git_oid {
         return self.gr_to_git.get(gr.bytes);
     }
 
@@ -519,6 +525,52 @@ const Gitmap = struct {
 };
 
 const ImportMemo = std.AutoHashMapUnmanaged([20]u8, Oid);
+const GitIds = std.AutoHashMapUnmanaged([20]u8, void);
+
+const ImportBlobMemo = struct {
+    recent: ImportMemo = .empty,
+    older: ImportMemo = .empty,
+    capacity: usize = 128 * 1024,
+
+    fn deinit(self: *ImportBlobMemo, alloc: std.mem.Allocator) void {
+        self.recent.deinit(alloc);
+        self.older.deinit(alloc);
+    }
+
+    fn get(self: *const ImportBlobMemo, key: [20]u8) ?Oid {
+        return self.recent.get(key) orelse self.older.get(key);
+    }
+
+    fn count(self: *const ImportBlobMemo) usize {
+        return self.recent.count() + self.older.count();
+    }
+
+    fn put(self: *ImportBlobMemo, alloc: std.mem.Allocator, key: [20]u8, id: Oid) !void {
+        if (self.recent.count() == self.capacity) {
+            std.mem.swap(ImportMemo, &self.recent, &self.older);
+            self.recent.clearRetainingCapacity();
+        }
+        try self.recent.put(alloc, key, id);
+    }
+};
+
+test "Git import memo retains a prior generation and bounds both maps" {
+    const alloc = std.testing.allocator;
+    var memo: ImportBlobMemo = .{ .capacity = 2 };
+    defer memo.deinit(alloc);
+    for (0..4) |i| {
+        const key: [20]u8 = @splat(@intCast(i));
+        try memo.put(alloc, key, Oid.ofBytes(&key));
+    }
+    const first: [20]u8 = @splat(0);
+    try std.testing.expect(memo.get(first).?.eql(Oid.ofBytes(&first)));
+    const fifth: [20]u8 = @splat(4);
+    try memo.put(alloc, fifth, Oid.ofBytes(&fifth));
+    try std.testing.expect(memo.get(first) == null);
+    try std.testing.expect(memo.get(@splat(2)) != null);
+    try std.testing.expect(memo.get(fifth).?.eql(Oid.ofBytes(&fifth)));
+    try std.testing.expectEqual(3, memo.count());
+}
 
 const SubtreeMemo = struct {
     const Entry = struct {
@@ -529,6 +581,7 @@ const SubtreeMemo = struct {
     paths: ?std.heap.ArenaAllocator = null,
     entries: std.AutoHashMapUnmanaged([20]u8, Entry) = .empty,
     remaining: usize = 4 * 1024 * 1024,
+    cache_internal: bool = false,
 
     fn deinit(self: *SubtreeMemo, alloc: std.mem.Allocator) void {
         self.entries.deinit(alloc);
@@ -559,17 +612,123 @@ const SubtreeMemo = struct {
     }
 };
 
+const EncodedSubtreeKey = struct {
+    id: [20]u8,
+    path_hash: u64,
+
+    fn init(id: [20]u8, prefix: []const u8) EncodedSubtreeKey {
+        return .{ .id = id, .path_hash = std.hash.Wyhash.hash(0, prefix) };
+    }
+};
+
+const EncodedSubtreeMemo = struct {
+    const generation_bytes = 12 * 1024 * 1024;
+    const generation_entries = 4096;
+    const small_run_bytes = 256 * 1024;
+    const large_run_bytes = 24 * 1024 * 1024;
+
+    const Run = struct {
+        storage: []u8,
+        prefix_len: usize,
+        count: u32,
+
+        fn prefix(self: Run) []const u8 {
+            return self.storage[0..self.prefix_len];
+        }
+
+        fn bytes(self: Run) []const u8 {
+            return self.storage[self.prefix_len..];
+        }
+
+        fn init(alloc: std.mem.Allocator, prefix_bytes: []const u8, run_bytes: []const u8, count: u32) !Run {
+            const storage = try alloc.alloc(u8, prefix_bytes.len + run_bytes.len);
+            @memcpy(storage[0..prefix_bytes.len], prefix_bytes);
+            @memcpy(storage[prefix_bytes.len..], run_bytes);
+            return .{ .storage = storage, .prefix_len = prefix_bytes.len, .count = count };
+        }
+    };
+
+    const Generation = struct {
+        runs: std.AutoHashMapUnmanaged(EncodedSubtreeKey, Run) = .empty,
+        bytes: usize = 0,
+
+        fn clear(self: *Generation, alloc: std.mem.Allocator) void {
+            var iter = self.runs.valueIterator();
+            while (iter.next()) |run| alloc.free(run.storage);
+            self.runs.clearRetainingCapacity();
+            self.bytes = 0;
+        }
+    };
+
+    current: usize = 0,
+    generations: [2]Generation = @splat(.{}),
+    large: ?struct { key: EncodedSubtreeKey, run: Run } = null,
+
+    fn deinit(self: *EncodedSubtreeMemo, alloc: std.mem.Allocator) void {
+        for (&self.generations) |*generation| {
+            generation.clear(alloc);
+            generation.runs.deinit(alloc);
+        }
+        if (self.large) |entry| alloc.free(entry.run.storage);
+    }
+
+    fn get(self: *const EncodedSubtreeMemo, key: EncodedSubtreeKey, prefix: []const u8) ?Run {
+        for (&self.generations) |*generation| {
+            if (generation.runs.get(key)) |run| {
+                if (std.mem.eql(u8, run.prefix(), prefix)) return run;
+            }
+        }
+        if (self.large) |entry| {
+            if (entry.key.path_hash == key.path_hash and std.mem.eql(u8, &entry.key.id, &key.id) and std.mem.eql(u8, entry.run.prefix(), prefix)) return entry.run;
+        }
+        return null;
+    }
+
+    fn remember(self: *EncodedSubtreeMemo, alloc: std.mem.Allocator, key: EncodedSubtreeKey, prefix: []const u8, bytes: []const u8, count: u32, uncached_count: u32) !void {
+        if (count < 2) return;
+        const size = try std.math.add(usize, prefix.len, bytes.len);
+        if (size > small_run_bytes) {
+            if (size > large_run_bytes or uncached_count < count - uncached_count) return;
+            if (self.large) |entry| alloc.free(entry.run.storage);
+            self.large = null;
+            self.large = .{ .key = key, .run = try .init(alloc, prefix, bytes, count) };
+            return;
+        }
+
+        var generation = &self.generations[self.current];
+        if (size > generation_bytes - generation.bytes or generation.runs.count() >= generation_entries) {
+            self.current ^= 1;
+            generation = &self.generations[self.current];
+            generation.clear(alloc);
+        }
+        if (generation.runs.contains(key)) return;
+        const run: Run = try .init(alloc, prefix, bytes, count);
+        errdefer alloc.free(run.storage);
+        try generation.runs.put(alloc, key, run);
+        generation.bytes += size;
+    }
+};
+
 const ImportBatch = struct {
-    blobs: ImportMemo = .empty,
+    blobs: ImportBlobMemo = .{},
     trees: ImportMemo = .empty,
+    directories: ?ImportMemo = null,
     subtrees: SubtreeMemo = .{},
     paths: ?std.heap.ArenaAllocator = null,
     entries: std.ArrayList(object.TreeEntry) = .empty,
+    encoded_trees: bool = false,
+    encoded_tree: std.ArrayList(u8) = .empty,
+    encoded_prefix: std.ArrayList(u8) = .empty,
+    encoded_subtrees: EncodedSubtreeMemo = .{},
     deadline: ?std.Io.Timestamp = null,
 
     fn deinit(self: *ImportBatch, alloc: std.mem.Allocator) void {
+        if (self.directories) |*directories| directories.deinit(alloc);
         if (self.paths) |*arena| arena.deinit();
         self.entries.deinit(alloc);
+        self.encoded_tree.deinit(alloc);
+        self.encoded_prefix.deinit(alloc);
+        self.encoded_subtrees.deinit(alloc);
         self.subtrees.deinit(alloc);
         self.trees.deinit(alloc);
         self.blobs.deinit(alloc);
@@ -582,19 +741,337 @@ const ImportBatch = struct {
     }
 };
 
-const WalkCtx = struct {
-    store: *Store,
-    repo: ?*c.git_repository,
-    paths: std.mem.Allocator,
-    entries: *std.ArrayList(object.TreeEntry),
-    lfs_session: ?*lfs.Session = null,
-    blobs: *ImportMemo,
-    subtrees: *SubtreeMemo,
-    cacheable: bool = true,
+const PreindexLayout = struct {
+    const max_blob_size = 64 * 1024 * 1024;
+    const chunking: cdc.Config = .{};
+    const max_chunks = max_blob_size / chunking.min_size + 1;
+    const alloc = std.heap.smp_allocator;
+
+    const Chunk = struct {
+        id: Oid,
+        raw: []const u8,
+        stored: ?[]u8,
+    };
+
+    source: *c.git_blob,
+    blob: Oid,
+    total: usize,
+    chunks: [max_chunks]Chunk = undefined,
+    len: usize = 0,
+
+    fn deinit(self: *PreindexLayout) void {
+        for (self.chunks[0..self.len]) |chunk| if (chunk.stored) |stored| alloc.free(stored);
+        c.git_blob_free(self.source);
+    }
+
+    fn persist(self: *const PreindexLayout, store: *Store, direct: bool) !void {
+        var ids: [max_chunks]Oid = undefined;
+        for (self.chunks[0..self.len], 0..) |chunk, i| {
+            try store.writeImportedObject(chunk.id, chunk.stored orelse chunk.raw, direct);
+            ids[i] = chunk.id;
+        }
+        var encoded: [object.Blob.single_chunk_encoded_len + Oid.len * (max_chunks - 1)]u8 = undefined;
+        const manifest: object.Blob = .{ .total_size = self.total, .chunks = ids[0..self.len] };
+        try store.writeImportedObject(self.blob, manifest.encodeInto(&encoded), direct);
+    }
 };
 
+const PreindexResult = union(enum) {
+    skipped,
+    deferred,
+    ready: PreindexLayout,
+};
+
+const PreindexWindow = struct {
+    keys: []const [20]u8 = &.{},
+    layouts: []PreindexResult = &.{},
+    gear: *const cdc.GearTable,
+    smudge: bool,
+    next: std.atomic.Value(usize) = .init(0),
+    raw_bytes: std.atomic.Value(usize) = .init(0),
+
+    fn launch(self: *PreindexWindow, io: std.Io, group: *std.Io.Group, workers: []const PreindexWorker, keys: []const [20]u8, layouts: []PreindexResult) !void {
+        self.keys = keys;
+        self.layouts = layouts[0..keys.len];
+        self.next.store(0, .monotonic);
+        self.raw_bytes.store(0, .monotonic);
+        @memset(self.layouts, .skipped);
+        for (workers[0..@min(workers.len, keys.len)]) |worker| {
+            group.concurrent(io, PreindexWorker.index, .{ worker, self, io }) catch try worker.index(self, io);
+        }
+    }
+
+    fn clear(self: *PreindexWindow) void {
+        for (self.layouts) |*result| {
+            if (result.* == .ready) result.ready.deinit();
+        }
+        self.layouts = &.{};
+        self.keys = &.{};
+    }
+
+    fn reserve(self: *PreindexWindow, size: usize) bool {
+        const byte_limit = PreindexLayout.max_blob_size;
+        var used = self.raw_bytes.load(.monotonic);
+        while (size <= byte_limit - used) {
+            used = self.raw_bytes.cmpxchgWeak(used, used + size, .monotonic, .monotonic) orelse return true;
+        }
+        return false;
+    }
+};
+
+const PreindexWorker = struct {
+    repo: ?*c.git_repository = null,
+    odb: ?*c.git_odb = null,
+    compressor: ?PackCompressor = null,
+
+    fn deinit(self: PreindexWorker) void {
+        if (self.compressor) |compressor| compressor.deinit();
+        c.git_odb_free(self.odb);
+        c.git_repository_free(self.repo);
+    }
+
+    fn index(self: PreindexWorker, window: *PreindexWindow, io: std.Io) std.Io.Cancelable!void {
+        while (true) {
+            try io.checkCancel();
+            const i = window.next.fetchAdd(1, .monotonic);
+            if (i >= window.keys.len) return;
+            window.layouts[i] = self.computeLayout(window.keys[i], window) catch .skipped;
+        }
+    }
+
+    fn computeLayout(self: PreindexWorker, key: [20]u8, window: *PreindexWindow) !PreindexResult {
+        var id: c.git_oid = std.mem.zeroes(c.git_oid);
+        @memcpy(id.id[0..20], &key);
+        var size: usize = undefined;
+        var kind: c.git_object_t = undefined;
+        if (c.git_odb_read_header(&size, &kind, self.odb, &id) != 0 or
+            kind != c.GIT_OBJECT_BLOB or size > PreindexLayout.max_blob_size) return .skipped;
+        if (!window.reserve(size)) return .deferred;
+
+        var accepted = false;
+        defer {
+            if (!accepted) _ = window.raw_bytes.fetchSub(size, .monotonic);
+        }
+        var blob: ?*c.git_blob = null;
+        if (c.git_blob_lookup(&blob, self.repo, &id) != 0) return .skipped;
+        var result: PreindexLayout = .{ .source = blob.?, .blob = undefined, .total = size };
+        defer if (!accepted) result.deinit();
+        if (c.git_blob_rawsize(blob) != size) return .skipped;
+        const data: []const u8 = if (size == 0) &.{} else @as([*]const u8, @ptrCast(c.git_blob_rawcontent(blob)))[0..size];
+        if (window.smudge and lfs.parsePointer(data) != null) return .skipped;
+        const gzip = std.mem.startsWith(u8, data, "\x1f\x8b\x08");
+
+        var ids: [PreindexLayout.max_chunks]Oid = undefined;
+        var chunker = cdc.Chunker.initWith(data, PreindexLayout.chunking, window.gear);
+        while (chunker.next()) |chunk| {
+            if (result.len == result.chunks.len) return .skipped;
+            const bytes = data[chunk.offset..][0..chunk.len];
+            const hash = Oid.ofBytes(bytes);
+            const compressor = if (self.compressor) |codec|
+                (if (gzip and !codec.worthRecompressing(bytes)) null else codec)
+            else
+                null;
+            result.chunks[result.len] = .{
+                .id = hash,
+                .raw = bytes,
+                .stored = try Store.packForDiskWith(PreindexLayout.alloc, bytes, compressor),
+            };
+            ids[result.len] = hash;
+            result.len += 1;
+        }
+        var encoded: [object.Blob.single_chunk_encoded_len + Oid.len * (PreindexLayout.max_chunks - 1)]u8 = undefined;
+        const manifest: object.Blob = .{ .total_size = size, .chunks = ids[0..result.len] };
+        result.blob = Oid.ofBytes(manifest.encodeInto(&encoded));
+        accepted = true;
+        return .{ .ready = result };
+    }
+};
+
+const PreindexKeys = struct {
+    const max_trees = 256 * 1024;
+    trees: GitIds = .empty,
+    seen: GitIds = .empty,
+    blobs: std.ArrayList([20]u8) = .empty,
+
+    fn deinit(self: *PreindexKeys, alloc: std.mem.Allocator) void {
+        self.trees.deinit(alloc);
+        self.seen.deinit(alloc);
+        self.blobs.deinit(alloc);
+    }
+
+    fn collectTree(self: *PreindexKeys, alloc: std.mem.Allocator, repo: ?*c.git_repository, id: *const c.git_oid, max_blobs: usize) !bool {
+        if (self.trees.count() >= max_trees) return false;
+        if ((try self.trees.getOrPut(alloc, id.id[0..20].*)).found_existing) return true;
+        var tree: ?*c.git_tree = null;
+        try check(c.git_tree_lookup(&tree, repo, id));
+        defer c.git_tree_free(tree);
+        for (0..c.git_tree_entrycount(tree)) |i| {
+            const entry = c.git_tree_entry_byindex(tree, i);
+            const entry_id = c.git_tree_entry_id(entry);
+            switch (c.git_tree_entry_type(entry)) {
+                c.GIT_OBJECT_TREE => if (!try self.collectTree(alloc, repo, entry_id, max_blobs)) return false,
+                c.GIT_OBJECT_BLOB => {
+                    if (modeFromGit(c.git_tree_entry_filemode(entry)) == null) continue;
+                    const key = entry_id.*.id[0..20].*;
+                    if ((try self.seen.getOrPut(alloc, key)).found_existing) continue;
+                    if (self.blobs.items.len >= max_blobs) return false;
+                    try self.blobs.append(alloc, key);
+                },
+                else => {},
+            }
+        }
+        return true;
+    }
+};
+
+fn preindexBlobs(
+    store: *Store,
+    repo: ?*c.git_repository,
+    path: [:0]const u8,
+    commits: []const c.git_oid,
+    batch: *ImportBatch,
+    smudge: bool,
+    progress: ?*Progress,
+) !void {
+    const max_workers = 8;
+    const worker_count = @min(max_workers, std.Thread.getCpuCount() catch 1);
+    if (worker_count < 2 or commits.len < 8) return;
+
+    const alloc = store.alloc;
+    var keys: PreindexKeys = .{};
+    defer keys.deinit(alloc);
+    for (commits) |*id| {
+        var commit: ?*c.git_commit = null;
+        try check(c.git_commit_lookup(&commit, repo, id));
+        defer c.git_commit_free(commit);
+        if (!try keys.collectTree(alloc, repo, c.git_commit_tree_id(commit), batch.blobs.capacity)) return;
+    }
+    if (keys.blobs.items.len < 128) return;
+
+    const compress = store.compressesObjects();
+    var workers: [max_workers]PreindexWorker = @splat(.{});
+    defer for (&workers) |*worker| worker.deinit();
+    for (workers[0..worker_count]) |*worker| {
+        if (c.git_repository_open_ext(&worker.repo, path.ptr, c.GIT_REPOSITORY_OPEN_NO_SEARCH, null) != 0 or
+            c.git_repository_odb(&worker.odb, worker.repo) != 0) return;
+        if (compress) worker.compressor = try PackCompressor.init(3);
+    }
+
+    const batch_size = 128;
+    const layouts = try alloc.alloc([batch_size]PreindexResult, 2);
+    defer alloc.free(layouts);
+    const gear = store.gitChunkGear();
+    const direct = store.canWriteImportedDirect();
+    var windows: [2]PreindexWindow = @splat(.{ .gear = gear, .smudge = smudge });
+    defer for (&windows) |*window| window.clear();
+    var pending: [2][batch_size][20]u8 = undefined;
+    var group: std.Io.Group = .init;
+    defer group.cancel(store.io);
+
+    if (progress) |p| p.update(.indexing, 0, keys.blobs.items.len);
+    var current: usize = 0;
+    var next_key: usize = @min(batch_size, keys.blobs.items.len);
+    @memcpy(pending[0][0..next_key], keys.blobs.items[0..next_key]);
+    try windows[0].launch(store.io, &group, workers[0..worker_count], pending[0][0..next_key], &layouts[0]);
+    var completed: usize = 0;
+    while (windows[current].keys.len != 0) {
+        try group.await(store.io);
+        const window = &windows[current];
+        const next = current ^ 1;
+        var deferred_count: usize = 0;
+        for (window.keys, window.layouts) |key, *result| {
+            if (result.* == .deferred) {
+                pending[next][deferred_count] = key;
+                deferred_count += 1;
+            }
+        }
+
+        const filled = @min(batch_size - deferred_count, keys.blobs.items.len - next_key);
+        @memcpy(pending[next][deferred_count..][0..filled], keys.blobs.items[next_key..][0..filled]);
+        next_key += filled;
+        try windows[next].launch(store.io, &group, workers[0..worker_count], pending[next][0 .. deferred_count + filled], &layouts[next]);
+
+        for (window.keys, window.layouts) |key, *result| {
+            if (result.* == .ready) {
+                try result.ready.persist(store, direct);
+                try batch.blobs.put(alloc, key, result.ready.blob);
+            }
+        }
+        completed += window.keys.len - deferred_count;
+        window.clear();
+        if (progress) |p| p.update(.indexing, completed, keys.blobs.items.len);
+        current = next;
+    }
+}
+
+const ImportFileCtx = struct {
+    store: *Store,
+    repo: ?*c.git_repository,
+    lfs_session: ?*lfs.Session,
+    blobs: *ImportBlobMemo,
+    cacheable: bool = true,
+
+    fn readBlob(self: *ImportFileCtx, git_id: *const c.git_oid) !Oid {
+        const key = git_id.id[0..20].*;
+        if (self.blobs.get(key)) |blob_oid| return blob_oid;
+        const alloc = self.store.alloc;
+        var blob: ?*c.git_blob = null;
+        try check(c.git_blob_lookup(&blob, self.repo, git_id));
+        defer c.git_blob_free(blob);
+        const raw = c.git_blob_rawcontent(blob);
+        const size: usize = @intCast(c.git_blob_rawsize(blob));
+        const bytes: []const u8 = if (size == 0)
+            &[_]u8{}
+        else
+            @as([*]const u8, @ptrCast(raw))[0..size];
+
+        // Git LFS smudge: a pointer blob stands in for the real file, so
+        // resolve it back to content before gr chunks and stores it. When
+        // the content cannot be had (offline, or smudge is off) the pointer
+        // is stored verbatim, exactly as git would.
+        var smudged: ?[]u8 = null;
+        var cacheable = true;
+        defer if (smudged) |s| alloc.free(s);
+        if (self.lfs_session) |sess| {
+            if (sess.smudge) {
+                if (lfs.parsePointer(bytes)) |p| {
+                    smudged = sess.resolve(p) catch null;
+                    cacheable = smudged != null;
+                    if (!cacheable) self.cacheable = false;
+                }
+            }
+        }
+        const content: []const u8 = smudged orelse bytes;
+        const blob_oid = try self.store.writeFileContent(content);
+        if (cacheable) try self.blobs.put(alloc, key, blob_oid);
+        return blob_oid;
+    }
+
+    fn readGitlink(self: *ImportFileCtx, id: *const c.git_oid) !Oid {
+        const hex = gitOidHex(id);
+        return self.store.writeFileContent(&hex);
+    }
+};
+
+const WalkCtx = struct {
+    files: ImportFileCtx,
+    paths: std.mem.Allocator,
+    entries: *std.ArrayList(object.TreeEntry),
+    subtrees: *SubtreeMemo,
+};
+
+fn validateGitTreeName(name: []const u8, root: bool) !void {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
+        std.mem.indexOfScalar(u8, name, '/') != null or std.ascii.eqlIgnoreCase(name, ".git") or
+        (root and std.ascii.eqlIgnoreCase(name, ".sdt")))
+    {
+        recordError("Git history contains a path reserved by SDT");
+        return Error.GitError;
+    }
+}
+
 fn walkTree(ctx: *WalkCtx, tree: ?*c.git_tree, prefix: []const u8) !bool {
-    const alloc = ctx.store.alloc;
+    const alloc = ctx.files.store.alloc;
     const n = c.git_tree_entrycount(tree);
     var leaf = true;
     var i: usize = 0;
@@ -603,6 +1080,7 @@ fn walkTree(ctx: *WalkCtx, tree: ?*c.git_tree, prefix: []const u8) !bool {
         const name = std.mem.span(c.git_tree_entry_name(entry));
         const etype = c.git_tree_entry_type(entry);
 
+        try validateGitTreeName(name, prefix.len == 0);
         const separator = @intFromBool(prefix.len != 0);
         const path = try ctx.paths.alloc(u8, prefix.len + separator + name.len);
         if (prefix.len != 0) {
@@ -620,58 +1098,221 @@ fn walkTree(ctx: *WalkCtx, tree: ?*c.git_tree, prefix: []const u8) !bool {
                 continue;
             }
             var sub: ?*c.git_tree = null;
-            try check(c.git_tree_lookup(&sub, ctx.repo, id));
+            try check(c.git_tree_lookup(&sub, ctx.files.repo, id));
             defer c.git_tree_free(sub);
             const start = ctx.entries.items.len;
             const child_leaf = try walkTree(ctx, sub, path);
-            if (child_leaf and ctx.cacheable) try ctx.subtrees.remember(alloc, key, path, ctx.entries.items[start..]);
+            const files = ctx.entries.items[start..];
+            if (ctx.files.cacheable and (child_leaf or (ctx.subtrees.cache_internal and files.len <= 8192))) {
+                try ctx.subtrees.remember(alloc, key, path, files);
+            }
         } else if (etype == c.GIT_OBJECT_BLOB) {
             const mode = modeFromGit(c.git_tree_entry_filemode(entry)) orelse continue;
-            const git_id = c.git_tree_entry_id(entry);
-            const key: [20]u8 = git_id.*.id[0..20].*;
-            if (ctx.blobs.get(key)) |blob_oid| {
-                try ctx.entries.append(alloc, .{ .mode = mode, .path = path, .blob = blob_oid });
-                continue;
-            }
-            var blob: ?*c.git_blob = null;
-            try check(c.git_blob_lookup(&blob, ctx.repo, git_id));
-            defer c.git_blob_free(blob);
-            const raw = c.git_blob_rawcontent(blob);
-            const size: usize = @intCast(c.git_blob_rawsize(blob));
-            const bytes: []const u8 = if (size == 0)
-                &[_]u8{}
-            else
-                @as([*]const u8, @ptrCast(raw))[0..size];
-
-            // Git LFS smudge: a pointer blob stands in for the real file, so
-            // resolve it back to content before gr chunks and stores it. When
-            // the content cannot be had (offline, or smudge is off) the pointer
-            // is stored verbatim, exactly as git would.
-            var smudged: ?[]u8 = null;
-            var cacheable = true;
-            defer if (smudged) |s| alloc.free(s);
-            if (ctx.lfs_session) |sess| {
-                if (sess.smudge) {
-                    if (lfs.parsePointer(bytes)) |p| {
-                        smudged = sess.resolve(p) catch null;
-                        cacheable = smudged != null;
-                        if (!cacheable) ctx.cacheable = false;
-                    }
-                }
-            }
-            const content: []const u8 = smudged orelse bytes;
-            const blob_oid = try ctx.store.writeFileContent(content);
-            if (cacheable) {
-                if (ctx.blobs.count() >= 16384) ctx.blobs.clearRetainingCapacity();
-                try ctx.blobs.put(alloc, key, blob_oid);
-            }
+            const blob_oid = try ctx.files.readBlob(c.git_tree_entry_id(entry));
             try ctx.entries.append(alloc, .{ .mode = mode, .path = path, .blob = blob_oid });
+        } else if (c.git_tree_entry_filemode(entry) == c.GIT_FILEMODE_COMMIT) {
+            const blob_oid = try ctx.files.readGitlink(c.git_tree_entry_id(entry));
+            try ctx.entries.append(alloc, .{ .mode = .gitlink, .path = path, .blob = blob_oid });
         } else {
             // skip submodules / gitlinks / anything else
             continue;
         }
     }
     return leaf;
+}
+
+const EncodedTreeWalk = struct {
+    const header_len = 1 + @sizeOf(u32);
+    const entry_header_len = @sizeOf(u32) + Oid.len + @sizeOf(u16);
+
+    files: ImportFileCtx,
+    memo: *EncodedSubtreeMemo,
+    output: *std.ArrayList(u8),
+    prefix: *std.ArrayList(u8),
+    count: u32 = 0,
+    uncached_count: u32 = 0,
+
+    fn appendLeaf(self: *EncodedTreeWalk, name: []const u8, mode: object.Mode, blob: Oid) !void {
+        const prefix = self.prefix.items;
+        const path_len = std.math.cast(u16, prefix.len + name.len) orelse return error.GitPathTooLong;
+        const entry = try self.output.addManyAsSlice(self.files.store.alloc, entry_header_len + @as(usize, path_len));
+        std.mem.writeInt(u32, entry[0..@sizeOf(u32)], @backingInt(mode), .big);
+        @memcpy(entry[@sizeOf(u32)..][0..Oid.len], &blob.bytes);
+        std.mem.writeInt(u16, entry[entry_header_len - @sizeOf(u16) ..][0..@sizeOf(u16)], path_len, .big);
+        @memcpy(entry[entry_header_len..][0..prefix.len], prefix);
+        @memcpy(entry[entry_header_len + prefix.len ..], name);
+        self.count = try std.math.add(u32, self.count, 1);
+        self.uncached_count += 1;
+    }
+
+    fn walk(self: *EncodedTreeWalk, tree: ?*c.git_tree) !void {
+        const alloc = self.files.store.alloc;
+        var previous_name: ?[]const u8 = null;
+        var previous_directory = false;
+        for (0..c.git_tree_entrycount(tree)) |i| {
+            const entry = c.git_tree_entry_byindex(tree, i);
+            const name = std.mem.span(c.git_tree_entry_name(entry));
+            const kind = c.git_tree_entry_type(entry);
+            try validateGitTreeName(name, self.prefix.items.len == 0);
+            const directory = kind == c.GIT_OBJECT_TREE;
+            if (previous_name) |previous| {
+                if (compareGitTreeNames(previous, previous_directory, name, directory) != .lt) return error.NoncanonicalGitTree;
+            }
+            previous_name = name;
+            previous_directory = directory;
+
+            switch (kind) {
+                c.GIT_OBJECT_TREE => {
+                    const prefix_len = self.prefix.items.len;
+                    defer self.prefix.shrinkRetainingCapacity(prefix_len);
+                    try self.prefix.appendSlice(alloc, name);
+                    try self.prefix.append(alloc, '/');
+                    const id = c.git_tree_entry_id(entry);
+                    const key = EncodedSubtreeKey.init(id.*.id[0..20].*, self.prefix.items);
+                    if (self.memo.get(key, self.prefix.items)) |run| {
+                        try self.output.appendSlice(alloc, run.bytes());
+                        self.count = try std.math.add(u32, self.count, run.count);
+                        continue;
+                    }
+
+                    var subtree: ?*c.git_tree = null;
+                    try check(c.git_tree_lookup(&subtree, self.files.repo, id));
+                    defer c.git_tree_free(subtree);
+                    const start = self.output.items.len;
+                    const first = self.count;
+                    const first_uncached = self.uncached_count;
+                    try self.walk(subtree);
+                    if (self.files.cacheable) {
+                        try self.memo.remember(alloc, key, self.prefix.items, self.output.items[start..], self.count - first, self.uncached_count - first_uncached);
+                    }
+                },
+                c.GIT_OBJECT_BLOB => {
+                    const mode = modeFromGit(c.git_tree_entry_filemode(entry)) orelse continue;
+                    const blob = try self.files.readBlob(c.git_tree_entry_id(entry));
+                    try self.appendLeaf(name, mode, blob);
+                },
+                else => {
+                    if (c.git_tree_entry_filemode(entry) == c.GIT_FILEMODE_COMMIT) {
+                        const blob = try self.files.readGitlink(c.git_tree_entry_id(entry));
+                        try self.appendLeaf(name, .gitlink, blob);
+                    }
+                },
+            }
+        }
+    }
+};
+
+fn compareGitTreeNames(a: []const u8, a_directory: bool, b: []const u8, b_directory: bool) std.math.Order {
+    const n = @min(a.len, b.len);
+    const order = std.mem.order(u8, a[0..n], b[0..n]);
+    if (order != .eq) return order;
+    const a_suffix: u8 = if (a.len > n) a[n] else if (a_directory) '/' else 0;
+    const b_suffix: u8 = if (b.len > n) b[n] else if (b_directory) '/' else 0;
+    return std.math.order(a_suffix, b_suffix);
+}
+
+const ImportedTree = struct {
+    id: Oid,
+    cacheable: bool,
+};
+
+fn importDirectoryTree(files: ImportFileCtx, tree: ?*c.git_tree, directories: *ImportMemo, root: bool) !ImportedTree {
+    var local = files;
+    local.cacheable = true;
+    const key = c.git_tree_id(tree).*.id[0..20].*;
+    const alloc = files.store.alloc;
+    const count = c.git_tree_entrycount(tree);
+    var entries = try std.ArrayList(object.Directory.Entry).initCapacity(alloc, count);
+    defer entries.deinit(alloc);
+    for (0..count) |i| {
+        const entry = c.git_tree_entry_byindex(tree, i);
+        const name = std.mem.span(c.git_tree_entry_name(entry));
+        try validateGitTreeName(name, root);
+        const id = c.git_tree_entry_id(entry);
+        const git_mode = c.git_tree_entry_filemode(entry);
+        const native: object.Directory.Entry = switch (c.git_tree_entry_type(entry)) {
+            c.GIT_OBJECT_TREE => child: {
+                const child_key = id.*.id[0..20].*;
+                if (directories.get(child_key)) |known| {
+                    break :child .{ .name = name, .mode = null, .id = known };
+                }
+                var subtree: ?*c.git_tree = null;
+                try check(c.git_tree_lookup(&subtree, files.repo, id));
+                defer c.git_tree_free(subtree);
+                const imported = try importDirectoryTree(local, subtree, directories, false);
+                local.cacheable = local.cacheable and imported.cacheable;
+                break :child .{ .name = name, .mode = null, .id = imported.id };
+            },
+            c.GIT_OBJECT_BLOB => .{
+                .name = name,
+                .mode = modeFromGit(git_mode) orelse continue,
+                .id = try local.readBlob(id),
+            },
+            else => if (git_mode == c.GIT_FILEMODE_COMMIT)
+                .{ .name = name, .mode = .gitlink, .id = try local.readGitlink(id) }
+            else
+                continue,
+        };
+        entries.appendAssumeCapacity(native);
+    }
+    const Entry = object.Directory.Entry;
+    if (!std.sort.isSorted(Entry, entries.items, {}, Entry.lessThan)) {
+        std.mem.sort(Entry, entries.items, {}, Entry.lessThan);
+    }
+    const id = try files.store.writeDirectory(entries.items);
+    if (!root and local.cacheable) {
+        if (directories.count() >= 256 * 1024) directories.clearRetainingCapacity();
+        try directories.put(alloc, key, id);
+    }
+    return .{ .id = id, .cacheable = local.cacheable };
+}
+
+fn importEncodedTree(files: ImportFileCtx, tree: ?*c.git_tree, batch: *ImportBatch) !ImportedTree {
+    const alloc = files.store.alloc;
+    const output = &batch.encoded_tree;
+    output.clearRetainingCapacity();
+    defer output.clearRetainingCapacity();
+    const prefix = &batch.encoded_prefix;
+    prefix.clearRetainingCapacity();
+    try output.appendNTimes(alloc, 0, EncodedTreeWalk.header_len);
+    var walk: EncodedTreeWalk = .{
+        .files = files,
+        .memo = &batch.encoded_subtrees,
+        .output = output,
+        .prefix = prefix,
+    };
+    try walk.walk(tree);
+    output.items[0] = @backingInt(object.Kind.tree);
+    std.mem.writeInt(u32, output.items[1..][0..@sizeOf(u32)], walk.count, .big);
+    return .{
+        .id = try files.store.writeImportedTreeBytes(output.items),
+        .cacheable = walk.files.cacheable,
+    };
+}
+
+fn importFlatTree(files: ImportFileCtx, tree: ?*c.git_tree, batch: *ImportBatch) !ImportedTree {
+    const alloc = files.store.alloc;
+    if (batch.paths == null) batch.paths = std.heap.ArenaAllocator.init(alloc);
+    const arena = &batch.paths.?;
+    defer {
+        batch.entries.clearRetainingCapacity();
+        _ = arena.reset(.retain_capacity);
+    }
+    var ctx = WalkCtx{
+        .files = files,
+        .paths = arena.allocator(),
+        .entries = &batch.entries,
+        .subtrees = &batch.subtrees,
+    };
+    _ = try walkTree(&ctx, tree, "");
+    const entries = batch.entries.items;
+    if (!std.sort.isSorted(object.TreeEntry, entries, {}, object.Tree.lessThan)) {
+        std.mem.sort(object.TreeEntry, entries, {}, object.Tree.lessThan);
+    }
+    return .{
+        .id = try files.store.writeImportedTree(.{ .entries = entries }),
+        .cacheable = ctx.files.cacheable,
+    };
 }
 
 fn importCommitTree(store: *Store, repo: ?*c.git_repository, commit: ?*c.git_commit, sess: ?*lfs.Session, batch: *ImportBatch) !Oid {
@@ -683,32 +1324,26 @@ fn importCommitTree(store: *Store, repo: ?*c.git_repository, commit: ?*c.git_com
     try check(c.git_commit_tree(&tree, commit));
     defer c.git_tree_free(tree);
 
-    if (batch.paths == null) batch.paths = std.heap.ArenaAllocator.init(alloc);
-    const arena = &batch.paths.?;
-    defer {
-        batch.entries.clearRetainingCapacity();
-        _ = arena.reset(.retain_capacity);
-    }
-    var ctx = WalkCtx{
-        .store = store,
-        .repo = repo,
-        .paths = arena.allocator(),
-        .entries = &batch.entries,
-        .lfs_session = sess,
-        .blobs = &batch.blobs,
-        .subtrees = &batch.subtrees,
-    };
-    _ = try walkTree(&ctx, tree, "");
-    const entries = batch.entries.items;
-    if (!std.sort.isSorted(object.TreeEntry, entries, {}, object.Tree.lessThan)) {
-        std.mem.sort(object.TreeEntry, entries, {}, object.Tree.lessThan);
-    }
-    const tree_oid = try store.writeTree(.{ .entries = entries });
-    if (ctx.cacheable) {
+    const files: ImportFileCtx = .{ .store = store, .repo = repo, .lfs_session = sess, .blobs = &batch.blobs };
+    const directory = if (batch.directories) |*directories|
+        importDirectoryTree(files, tree, directories, true) catch |err| switch (err) {
+            error.UnorderedDirectory => null,
+            else => return err,
+        }
+    else
+        null;
+    const result = directory orelse if (batch.encoded_trees)
+        importEncodedTree(files, tree, batch) catch |err| switch (err) {
+            error.NoncanonicalGitTree => try importFlatTree(files, tree, batch),
+            else => return err,
+        }
+    else
+        try importFlatTree(files, tree, batch);
+    if (result.cacheable) {
         if (batch.trees.count() >= 4096) batch.trees.clearRetainingCapacity();
-        try batch.trees.put(alloc, key, tree_oid);
+        try batch.trees.put(alloc, key, result.id);
     }
-    return tree_oid;
+    return result.id;
 }
 
 /// Import a single git commit (by id) into `store` as a superdetermine change, reusing
@@ -891,7 +1526,7 @@ fn importReachable(
 
 /// Push every local branch tip and every tag's target commit onto `walk`, so it
 /// covers exactly the history an import has to cover.
-fn pushImportTips(walk: ?*c.git_revwalk, repo: ?*c.git_repository) void {
+fn pushImportTips(walk: ?*c.git_revwalk, repo: ?*c.git_repository) !void {
     {
         var iter: ?*c.git_branch_iterator = null;
         if (c.git_branch_iterator_new(&iter, repo, c.GIT_BRANCH_LOCAL) == 0) {
@@ -903,7 +1538,7 @@ fn pushImportTips(walk: ?*c.git_revwalk, repo: ?*c.git_repository) void {
                 var obj: ?*c.git_object = null;
                 if (c.git_reference_peel(&obj, ref, c.GIT_OBJECT_COMMIT) == 0) {
                     defer c.git_object_free(obj);
-                    _ = c.git_revwalk_push(walk, c.git_object_id(obj));
+                    try check(c.git_revwalk_push(walk, c.git_object_id(obj)));
                 }
             }
         }
@@ -922,11 +1557,46 @@ fn pushImportTips(walk: ?*c.git_revwalk, repo: ?*c.git_repository) void {
                 var obj: ?*c.git_object = null;
                 if (c.git_reference_peel(&obj, ref, c.GIT_OBJECT_COMMIT) == 0) {
                     defer c.git_object_free(obj);
-                    _ = c.git_revwalk_push(walk, c.git_object_id(obj));
+                    try check(c.git_revwalk_push(walk, c.git_object_id(obj)));
                 }
             }
         }
     }
+}
+
+const OriginTip = struct { name: []const u8, id: c.git_oid };
+
+fn readOriginTips(alloc: std.mem.Allocator, repo: ?*c.git_repository) ![]OriginTip {
+    var references: ?*c.git_reference_iterator = null;
+    try check(c.git_reference_iterator_glob_new(&references, repo, "refs/remotes/origin/*"));
+    defer c.git_reference_iterator_free(references);
+
+    const prefix = "refs/remotes/origin/";
+    var tips: std.ArrayList(OriginTip) = .empty;
+    errdefer {
+        for (tips.items) |tip| alloc.free(tip.name);
+        tips.deinit(alloc);
+    }
+    while (true) {
+        var ref: ?*c.git_reference = null;
+        const next = c.git_reference_next(&ref, references);
+        if (next == c.GIT_ITEROVER) break;
+        try check(next);
+        defer c.git_reference_free(ref);
+        const id = c.git_reference_target(ref);
+        if (id == null) continue;
+        const full_name = std.mem.span(c.git_reference_name(ref));
+        const name = try alloc.dupe(u8, full_name[prefix.len..]);
+        errdefer alloc.free(name);
+        try tips.append(alloc, .{ .name = name, .id = id.* });
+    }
+    return tips.toOwnedSlice(alloc);
+}
+
+fn writeImportedBranch(store: *Store, name: []const u8, id: Oid) !void {
+    if ((store.readRef(name) catch Oid.zero()).eql(id)) return;
+    try branches.prepareRefPath(store, name);
+    try store.updateRef(name, id);
 }
 
 /// Import ALL local branches and ALL tags (each with full history) from the git
@@ -936,6 +1606,14 @@ fn pushImportTips(walk: ?*c.git_revwalk, repo: ?*c.git_repository) void {
 /// branch. Lossless in structure/content/metadata (git SHAs are not preserved;
 /// gr re-hashes with its own content-addressed store).
 pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress) !void {
+    return importGitHistory(store, git_repo_path, progress, false);
+}
+
+pub fn importClonedHistory(store: *Store, git_repo_path: []const u8, progress: ?*Progress) !void {
+    return importGitHistory(store, git_repo_path, progress, true);
+}
+
+fn importGitHistory(store: *Store, git_repo_path: []const u8, progress: ?*Progress, include_origin: bool) !void {
     ensureInit();
     const alloc = store.alloc;
 
@@ -953,14 +1631,24 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
     try check(c.git_revwalk_new(&walk, repo));
     defer c.git_revwalk_free(walk);
     _ = c.git_revwalk_sorting(walk, c.GIT_SORT_TOPOLOGICAL | c.GIT_SORT_REVERSE);
-    pushImportTips(walk, repo);
+    try pushImportTips(walk, repo);
+    const origin: []const OriginTip = if (include_origin) try readOriginTips(alloc, repo) else &.{};
+    defer if (include_origin) {
+        for (origin) |tip| alloc.free(tip.name);
+        alloc.free(origin);
+    };
+    for (origin) |*tip| {
+        try check(c.git_revwalk_push(walk, &tip.id));
+    }
 
     // Count the walk up front so the import bar has a real denominator. Only
     // worth the second pass when someone is watching it.
     const show_progress = progress != null and ui.isTty();
+    const fresh_clone = include_origin and c.git_repository_is_bare(repo) == 1 and map.git_to_gr.count() == 0;
+    const retain_commits = show_progress or fresh_clone;
     var commits: std.ArrayList(c.git_oid) = .empty;
     defer commits.deinit(alloc);
-    if (show_progress) {
+    if (retain_commits) {
         var cid: c.git_oid = undefined;
         while (true) {
             const next = c.git_revwalk_next(&cid, walk);
@@ -981,14 +1669,22 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
     errdefer if (progress) |p| p.finish();
     var batch: ImportBatch = .{};
     defer batch.deinit(alloc);
+    if (fresh_clone) {
+        batch.directories = .empty;
+        batch.encoded_trees = true;
+        batch.subtrees.remaining = 32 * 1024 * 1024;
+        batch.subtrees.cache_internal = true;
+    }
     const active_session = if (session) |*s| s else null;
-    if (show_progress) {
-        const p = progress.?;
+    if (fresh_clone) try store.beginImportPack();
+    errdefer if (fresh_clone) store.abortImportPack();
+    if (fresh_clone) try preindexBlobs(store, repo, path_z, commits.items, &batch, if (active_session) |s| s.smudge else false, progress);
+    if (retain_commits) {
         for (commits.items, 1..) |*cid, imported| {
             _ = try importCommit(store, repo, &map, cid, active_session, &batch);
-            p.update(.importing, imported, commits.items.len);
+            if (progress) |p| p.update(.importing, imported, commits.items.len);
         }
-        p.finish();
+        if (progress) |p| p.finish();
     } else {
         var cid: c.git_oid = undefined;
         while (true) {
@@ -998,6 +1694,8 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
             _ = try importCommit(store, repo, &map, &cid, active_session, &batch);
         }
     }
+
+    if (fresh_clone) try store.finishImportPack();
 
     // Create sdt branch refs.
     {
@@ -1015,9 +1713,13 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
             defer c.git_object_free(obj);
             const name = std.mem.span(name_c);
             if (map.lookupGr(c.git_object_id(obj))) |gr| {
-                if (!(store.readRef(name) catch Oid.zero()).eql(gr)) try store.updateRef(name, gr);
+                try writeImportedBranch(store, name, gr);
             }
         }
+    }
+    for (origin) |*tip| {
+        if (store.refExists(tip.name)) continue;
+        if (map.lookupGr(&tip.id)) |gr| try writeImportedBranch(store, tip.name, gr);
     }
     // Create gr tag refs (lightweight; hex + '\n').
     {
@@ -1039,6 +1741,7 @@ pub fn importAll(store: *Store, git_repo_path: []const u8, progress: ?*Progress)
                 if (map.lookupGr(c.git_object_id(obj))) |gr| {
                     var pbuf: [512]u8 = undefined;
                     const pth = std.fmt.bufPrint(&pbuf, "refs/tags/{s}", .{tname}) catch continue;
+                    try store.root.createDirPath(store.io, std.fs.path.dirnamePosix(pth).?);
                     var hbuf: [65]u8 = undefined;
                     _ = gr.toHex(hbuf[0..64]);
                     hbuf[64] = '\n';
@@ -1070,6 +1773,7 @@ fn gitFilemode(mode: object.Mode) c.git_filemode_t {
     return switch (mode) {
         .executable => c.GIT_FILEMODE_BLOB_EXECUTABLE,
         .symlink => c.GIT_FILEMODE_LINK,
+        .gitlink => c.GIT_FILEMODE_COMMIT,
         else => c.GIT_FILEMODE_BLOB,
     };
 }
@@ -1184,9 +1888,13 @@ fn buildGitTree(
 
     for (tree.entries) |e| {
         if (e.mode == .sealed) continue;
-        var blob_oid: c.git_oid = undefined;
-        var reused = false;
-        if (cache) |bc| {
+        var blob_oid: ?c.git_oid = null;
+        if (e.mode == .gitlink) {
+            const hex = try store.readFileContent(e.blob);
+            defer alloc.free(hex);
+            if (hex.len != 40) return Store.Error.CorruptObject;
+            blob_oid = parseGitOid(hex) orelse return Store.Error.CorruptObject;
+        } else if (cache) |bc| {
             if (bc.get(e.blob)) |hit| {
                 const usable = switch (hit.kind) {
                     .plain => sess == null or !attrs.isLfs(e.path),
@@ -1198,12 +1906,11 @@ fn buildGitTree(
                         if (hit.kind != .plain) s.markPending(&hit.lfs_oid_hex, hit.lfs_size) catch {};
                     }
                     blob_oid = hit.git_oid;
-                    reused = true;
                 }
             }
         }
 
-        if (!reused) {
+        if (blob_oid == null) {
             const content = try store.readFileContent(e.blob);
             defer alloc.free(content);
 
@@ -1232,10 +1939,12 @@ fn buildGitTree(
             }
             const payload: []const u8 = pointer orelse content;
 
-            try check(c.git_blob_create_from_buffer(&blob_oid, repo, payload.ptr, payload.len));
+            var id: c.git_oid = undefined;
+            try check(c.git_blob_create_from_buffer(&id, repo, payload.ptr, payload.len));
+            blob_oid = id;
             exported_blobs += 1;
             if (cache) |bc| try bc.put(alloc, e.blob, .{
-                .git_oid = blob_oid,
+                .git_oid = id,
                 .kind = kind,
                 .lfs_oid_hex = lfs_oid_hex,
                 .lfs_size = lfs_size,
@@ -1260,7 +1969,7 @@ fn buildGitTree(
         const gop = try cur.children.getOrPut(aa, comp);
         gop.key_ptr.* = try aa.dupe(u8, comp);
         const leaf = try aa.create(ExportNode);
-        leaf.* = .{ .is_dir = false, .children = .{}, .blob_oid = blob_oid, .filemode = gitFilemode(e.mode) };
+        leaf.* = .{ .is_dir = false, .children = .{}, .blob_oid = blob_oid.?, .filemode = gitFilemode(e.mode) };
         gop.value_ptr.* = leaf;
     }
 
@@ -1272,30 +1981,35 @@ fn buildGitTree(
 
 /// Collect the ancestors of `tip` (inclusive) into `out` in oldest-first order
 /// (a change appears after all its parents). `seen` dedups shared ancestors.
-fn collectChain(store: *Store, o: Oid, out: *std.ArrayList(Oid), seen: *std.StringHashMapUnmanaged(void), alloc: std.mem.Allocator) !void {
-    var hbuf: [64]u8 = undefined;
-    const hx = o.toHex(&hbuf);
-    if (seen.contains(hx)) return;
-    try seen.put(alloc, try alloc.dupe(u8, hx), {});
+fn collectChain(store: *Store, o: Oid, out: *std.ArrayList(Oid), seen: *std.AutoHashMapUnmanaged([Oid.len]u8, void), repo: ?*c.git_repository, anchors: ?*const Gitmap) !void {
+    const alloc = store.alloc;
+    if ((try seen.getOrPut(alloc, o.bytes)).found_existing) return;
+    if (anchors) |map| {
+        if (existingGitCommit(repo, map, o) != null) return;
+    }
     const change = try store.readChange(o);
     defer object.freeChange(alloc, change);
-    for (change.parents) |p| try collectChain(store, p, out, seen, alloc);
+    for (change.parents) |p| try collectChain(store, p, out, seen, repo, anchors);
     try out.append(alloc, o);
 }
+
+fn existingGitCommit(repo: ?*c.git_repository, map: *const Gitmap, gr: Oid) ?c.git_oid {
+    const id = map.lookupGit(gr) orelse return null;
+    var commit: ?*c.git_commit = null;
+    if (c.git_commit_lookup(&commit, repo, &id) != 0) return null;
+    c.git_commit_free(commit);
+    return id;
+}
+
+const ExportedCommits = std.AutoHashMapUnmanaged([Oid.len]u8, c.git_oid);
 
 /// Export a single gr change as a git commit (parents already exported/mapped).
 /// Reuses the mapped git commit if it still exists in `repo`. Root changes (no
 /// gr parents) chain onto `graft` if provided (used to fast-forward onto an
 /// existing branch tip). Returns the git commit id and records it in the map.
-fn exportChange(store: *Store, repo: ?*c.git_repository, map: *Gitmap, gr: Oid, graft: ?*const c.git_oid, sess: ?*lfs.Session, cache: ?*BlobCache, fresh: bool) !c.git_oid {
+fn exportChange(store: *Store, repo: ?*c.git_repository, map: *Gitmap, written: *const ExportedCommits, gr: Oid, graft: ?*const c.git_oid, sess: ?*lfs.Session, cache: ?*BlobCache, fresh: bool) !c.git_oid {
     if (!fresh) {
-        if (map.lookupGit(gr)) |existing| {
-            var commit: ?*c.git_commit = null;
-            if (c.git_commit_lookup(&commit, repo, &existing) == 0) {
-                c.git_commit_free(commit);
-                return existing;
-            }
-        }
+        if (existingGitCommit(repo, map, gr)) |existing| return existing;
     }
 
     const alloc = store.alloc;
@@ -1330,11 +2044,11 @@ fn exportChange(store: *Store, repo: ?*c.git_repository, map: *Gitmap, gr: Oid, 
         }
     } else {
         for (change.parents) |p| {
-            if (map.lookupGit(p)) |goid| {
-                var pc: ?*c.git_commit = null;
-                var gcopy = goid;
-                if (c.git_commit_lookup(&pc, repo, &gcopy) == 0) try parent_commits.append(alloc, pc);
-            }
+            const goid = written.get(p.bytes) orelse map.lookupGit(p) orelse return Error.GitError;
+            var pc: ?*c.git_commit = null;
+            try check(c.git_commit_lookup(&pc, repo, &goid));
+            errdefer c.git_commit_free(pc);
+            try parent_commits.append(alloc, pc);
         }
     }
 
@@ -1353,19 +2067,25 @@ fn exportChange(store: *Store, repo: ?*c.git_repository, map: *Gitmap, gr: Oid, 
 /// Returns the git commit id of the tip.
 fn exportChain(store: *Store, repo: ?*c.git_repository, map: *Gitmap, tip: Oid, graft: ?*const c.git_oid, sess: ?*lfs.Session, fresh: bool) !c.git_oid {
     const alloc = store.alloc;
+    const can_anchor = !fresh and c.git_repository_is_shallow(repo) == 0;
+    if (can_anchor) {
+        if (existingGitCommit(repo, map, tip)) |existing| return existing;
+    }
     var out: std.ArrayList(Oid) = .empty;
     defer out.deinit(alloc);
-    var seen: std.StringHashMapUnmanaged(void) = .{};
-    defer {
-        var it = seen.keyIterator();
-        while (it.next()) |k| alloc.free(k.*);
-        seen.deinit(alloc);
-    }
-    try collectChain(store, tip, &out, &seen, alloc);
+    var seen: std.AutoHashMapUnmanaged([Oid.len]u8, void) = .empty;
+    defer seen.deinit(alloc);
+    try collectChain(store, tip, &out, &seen, repo, if (can_anchor) map else null);
+    if (out.items.len == 0) return existingGitCommit(repo, map, tip) orelse Error.GitError;
     var cache: BlobCache = .{};
     defer cache.deinit(alloc);
+    var written: ExportedCommits = .empty;
+    defer written.deinit(alloc);
     var last: c.git_oid = undefined;
-    for (out.items) |o| last = try exportChange(store, repo, map, o, graft, sess, &cache, fresh);
+    for (out.items) |o| {
+        last = try exportChange(store, repo, map, &written, o, graft, sess, &cache, fresh);
+        try written.put(alloc, o.bytes, last);
+    }
     return last;
 }
 
@@ -1551,13 +2271,12 @@ pub fn exportAllForced(store: *Store, dest_git_repo_path: []const u8, force: boo
 
     // Export every sdt branch.
     {
-        var dir = try store.root.openDir(store.io, "refs/heads", .{ .iterate = true });
-        defer dir.close(store.io);
-        var it = dir.iterate();
-        while (try it.next(store.io)) |entry| {
-            if (entry.kind != .file) continue;
-            const bname = try alloc.dupe(u8, entry.name);
-            defer alloc.free(bname);
+        const names = try branches.list(store, alloc);
+        defer {
+            for (names) |name| alloc.free(name);
+            alloc.free(names);
+        }
+        for (names) |bname| {
             const tip_gr = store.readRef(bname) catch continue;
 
             var ref_buf: [512]u8 = undefined;
@@ -1587,24 +2306,20 @@ pub fn exportAllForced(store: *Store, dest_git_repo_path: []const u8, force: boo
     if (store.root.openDir(store.io, "refs/tags", .{ .iterate = true })) |*tdir_const| {
         var tdir = tdir_const.*;
         defer tdir.close(store.io);
-        var it = tdir.iterate();
+        var it = try tdir.walk(alloc);
+        defer it.deinit();
         while (try it.next(store.io)) |entry| {
             if (entry.kind != .file) continue;
-            var pbuf: [512]u8 = undefined;
-            const pth = try std.fmt.bufPrint(&pbuf, "refs/tags/{s}", .{entry.name});
-            const data = store.root.readFileAlloc(store.io, pth, alloc, .unlimited) catch continue;
+            const data = tdir.readFileAlloc(store.io, entry.path, alloc, .unlimited) catch continue;
             defer alloc.free(data);
             const trimmed = std.mem.trim(u8, data, "\n \t\r");
             const gr = Oid.fromHex(trimmed) catch continue;
-            const git_oid = map.lookupGit(gr) orelse continue;
-            var target_obj: ?*c.git_object = null;
-            var gcopy = git_oid;
-            if (c.git_object_lookup(&target_obj, repo, &gcopy, c.GIT_OBJECT_COMMIT) != 0) continue;
-            defer c.git_object_free(target_obj);
+            const git_oid = existingGitCommit(repo, &map, gr) orelse
+                try exportChain(store, repo, &map, gr, null, if (session) |*s| s else null, force);
             var tref_buf: [512]u8 = undefined;
-            const tref = try std.mem.printSentinel(&tref_buf, "refs/tags/{s}", .{entry.name}, 0);
+            const tref = try std.mem.printSentinel(&tref_buf, "refs/tags/{s}", .{entry.path}, 0);
             var tag_ref: ?*c.git_reference = null;
-            if (c.git_reference_create(&tag_ref, repo, tref.ptr, &gcopy, 1, null) == 0) {
+            if (c.git_reference_create(&tag_ref, repo, tref.ptr, &git_oid, 1, null) == 0) {
                 c.git_reference_free(tag_ref);
             }
         }
@@ -1689,7 +2404,7 @@ fn exportTipOnto(store: *Store, dest_git_repo_path: []const u8, git_branch: ?[]c
 /// HEAD into `store` so the superdetermine ref is populated.
 pub fn cloneGit(store: *Store, url_or_path: []const u8, into_dir: []const u8) !void {
     try cloneGitOnly(store.alloc, url_or_path, into_dir, null);
-    try importAll(store, into_dir, null);
+    try importClonedHistory(store, into_dir, null);
 }
 
 pub fn cloneGitOnly(
@@ -1697,6 +2412,25 @@ pub fn cloneGitOnly(
     url_or_path: []const u8,
     into_dir: []const u8,
     progress: ?*Progress,
+) !void {
+    try cloneGitOnlyImpl(alloc, url_or_path, into_dir, progress, false);
+}
+
+pub fn cloneBareSource(
+    alloc: std.mem.Allocator,
+    url_or_path: []const u8,
+    into_dir: []const u8,
+    progress: ?*Progress,
+) !void {
+    try cloneGitOnlyImpl(alloc, url_or_path, into_dir, progress, true);
+}
+
+fn cloneGitOnlyImpl(
+    alloc: std.mem.Allocator,
+    url_or_path: []const u8,
+    into_dir: []const u8,
+    progress: ?*Progress,
+    bare: bool,
 ) !void {
     ensureInit();
 
@@ -1718,10 +2452,12 @@ pub fn cloneGitOnly(
         opts.checkout_opts.progress_payload = @ptrCast(p);
     }
 
+    opts.bare = @intFromBool(bare);
+    if (bare) opts.local = c.GIT_CLONE_LOCAL;
     var repo: ?*c.git_repository = null;
+    defer c.git_repository_free(repo);
     errdefer if (progress) |p| p.finish();
     try check(c.git_clone(&repo, url_z.ptr, into_z.ptr, &opts));
-    c.git_repository_free(repo);
     if (progress) |p| p.finish();
 }
 
@@ -1754,6 +2490,7 @@ fn namedMirrorRepoPath(store: *Store, name: []const u8) ![:0]u8 {
 fn collectTreePointers(
     alloc: std.mem.Allocator,
     repo: ?*c.git_repository,
+    odb: ?*c.git_odb,
     tree: ?*c.git_tree,
     out: *std.ArrayList(lfs.Request),
 ) !void {
@@ -1766,12 +2503,17 @@ fn collectTreePointers(
             var sub: ?*c.git_tree = null;
             if (c.git_tree_lookup(&sub, repo, c.git_tree_entry_id(entry)) != 0) continue;
             defer c.git_tree_free(sub);
-            try collectTreePointers(alloc, repo, sub, out);
+            try collectTreePointers(alloc, repo, odb, sub, out);
             continue;
         }
         if (etype != c.GIT_OBJECT_BLOB) continue;
+        const id = c.git_tree_entry_id(entry);
+        var declared_size: usize = undefined;
+        var kind: c.git_object_t = undefined;
+        if (c.git_odb_read_header(&declared_size, &kind, odb, id) == 0 and
+            (kind != c.GIT_OBJECT_BLOB or declared_size == 0 or declared_size > lfs.max_pointer_bytes)) continue;
         var blob: ?*c.git_blob = null;
-        if (c.git_blob_lookup(&blob, repo, c.git_tree_entry_id(entry)) != 0) continue;
+        if (c.git_blob_lookup(&blob, repo, id) != 0) continue;
         defer c.git_blob_free(blob);
         const size: usize = @intCast(c.git_blob_rawsize(blob));
         if (size == 0 or size > lfs.max_pointer_bytes) continue;
@@ -1795,6 +2537,10 @@ fn uploadLfsForBranch(
 ) !usize {
     const alloc = store.alloc;
 
+    var session = lfsSessionFor(store, repo, remote_url) orelse return 0;
+    defer session.deinit();
+    if (!session.uploads or session.endpoint == null) return 0;
+
     var ref_buf: [512]u8 = undefined;
     const ref_name = std.mem.printSentinel(&ref_buf, "refs/heads/{s}", .{branch}, 0) catch return 0;
     var tip: c.git_oid = undefined;
@@ -1811,11 +2557,12 @@ fn uploadLfsForBranch(
         for (reqs.items) |r| alloc.free(r.oid_hex);
         reqs.deinit(alloc);
     }
-    try collectTreePointers(alloc, repo, tree, &reqs);
+    var odb: ?*c.git_odb = null;
+    try check(c.git_repository_odb(&odb, repo));
+    defer c.git_odb_free(odb);
+    try collectTreePointers(alloc, repo, odb, tree, &reqs);
     if (reqs.items.len == 0) return 0;
 
-    var session = lfsSessionFor(store, repo, remote_url) orelse return 0;
-    defer session.deinit();
     return session.uploadObjects(reqs.items) catch 0;
 }
 
@@ -2034,6 +2781,21 @@ pub fn fetchRemoteTip(
     opts.callbacks.credentials = credentialsCb;
     opts.update_fetchhead = 0;
 
+    try check(c.git_remote_connect(remote, c.GIT_DIRECTION_FETCH, &opts.callbacks, &opts.proxy_opts, &opts.custom_headers));
+    {
+        const advertised = (try pickFetchedBranch(store, remote, branch_opt, head_branch)) orelse return Error.GitError;
+        errdefer alloc.free(advertised.name);
+        var map = try Gitmap.load(store);
+        defer map.deinit();
+        if (map.lookupGr(&advertised.id)) |tip| {
+            if (store.has(tip)) {
+                lfs_unresolved = 0;
+                return .{ .tip = tip, .branch = advertised.name };
+            }
+        }
+        alloc.free(advertised.name);
+    }
+
     try check(c.git_remote_fetch(remote, &strarr, &opts, null));
 
     const chosen = (try pickFetchedBranch(store, remote, branch_opt, head_branch)) orelse {
@@ -2041,9 +2803,12 @@ pub fn fetchRemoteTip(
     };
     errdefer alloc.free(chosen.name);
 
-    var revision: [40]u8 = undefined;
-    try check(c.git_oid_fmt(&revision, &chosen.id));
-    const tip = try importRefChange(store, mirror_abs, &revision);
+    var map = try Gitmap.load(store);
+    defer map.deinit();
+    var batch: ImportBatch = .{};
+    defer batch.deinit(alloc);
+    const tip = try importReachable(store, repo, &map, &chosen.id, &.{}, null, &batch);
+    try map.save(store);
     return .{ .tip = tip, .branch = chosen.name };
 }
 
@@ -2275,34 +3040,40 @@ pub const RefLookup = union(enum) {
     mapped: Oid,
 };
 
-/// Resolve a git revision (`origin/master`, `HEAD~3`, a git sha) in the repo at
-/// `work_dir_path` and translate it into the sdt change it was imported as.
-pub fn lookupGitRef(store: *Store, work_dir_path: []const u8, spec: []const u8) RefLookup {
+fn resolveCommitOid(alloc: std.mem.Allocator, work_dir_path: []const u8, spec: []const u8) !?c.git_oid {
     ensureInit();
-    const alloc = store.alloc;
-
-    const path_z = alloc.dupeSentinel(u8, work_dir_path, 0) catch return .missing;
+    const path_z = try alloc.dupeSentinel(u8, work_dir_path, 0);
     defer alloc.free(path_z);
-    const spec_z = alloc.dupeSentinel(u8, spec, 0) catch return .missing;
+    const spec_z = try alloc.dupeSentinel(u8, spec, 0);
     defer alloc.free(spec_z);
 
     var repo: ?*c.git_repository = null;
-    if (c.git_repository_open(&repo, path_z.ptr) != 0) return .missing;
+    if (c.git_repository_open(&repo, path_z.ptr) != 0) return null;
     defer c.git_repository_free(repo);
 
     var obj: ?*c.git_object = null;
-    if (c.git_revparse_single(&obj, repo, spec_z.ptr) != 0) return .missing;
+    if (c.git_revparse_single(&obj, repo, spec_z.ptr) != 0) return null;
     defer c.git_object_free(obj);
 
     var commit: ?*c.git_object = null;
-    if (c.git_object_peel(&commit, obj, c.GIT_OBJECT_COMMIT) != 0) return .missing;
+    if (c.git_object_peel(&commit, obj, c.GIT_OBJECT_COMMIT) != 0) return null;
     defer c.git_object_free(commit);
+    return c.git_object_id(commit).*;
+}
 
-    const git_oid = c.git_object_id(commit);
-    var map = Gitmap.load(store) catch return .{ .unmapped = gitOidHex(git_oid) };
+pub fn resolveCommitHex(alloc: std.mem.Allocator, work_dir_path: []const u8, spec: []const u8) !?[40]u8 {
+    const id = (try resolveCommitOid(alloc, work_dir_path, spec)) orelse return null;
+    return gitOidHex(&id);
+}
+
+/// Resolve a git revision (`origin/master`, `HEAD~3`, a git sha) in the repo at
+/// `work_dir_path` and translate it into the sdt change it was imported as.
+pub fn lookupGitRef(store: *Store, work_dir_path: []const u8, spec: []const u8) RefLookup {
+    const git_oid = (resolveCommitOid(store.alloc, work_dir_path, spec) catch null) orelse return .missing;
+    var map = Gitmap.load(store) catch return .{ .unmapped = gitOidHex(&git_oid) };
     defer map.deinit();
-    if (map.lookupGr(git_oid)) |gr| return .{ .mapped = gr };
-    return .{ .unmapped = gitOidHex(git_oid) };
+    if (map.lookupGr(&git_oid)) |gr| return .{ .mapped = gr };
+    return .{ .unmapped = gitOidHex(&git_oid) };
 }
 
 /// Hex id of `branch`'s tip in the git repo at `work_dir_path`, or null when the
@@ -2824,6 +3595,68 @@ test "importHead from a libgit2-created repo" {
     try testing.expect(found_nested);
 }
 
+test "Git import and export preserve a submodule commit absent from the parent repository" {
+    ensureInit();
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source = try initGitOnMain(io, alloc, &tmp.dir, "source");
+    defer alloc.free(source.abs);
+    defer c.git_repository_free(source.repo);
+
+    const hex = "0123456789abcdef0123456789abcdef01234567";
+    const target = parseGitOid(hex).?;
+    var builder: ?*c.git_treebuilder = null;
+    try check(c.git_treebuilder_new(&builder, source.repo, null));
+    defer c.git_treebuilder_free(builder);
+    try check(c.git_treebuilder_insert(null, builder, "dependency", &target, c.GIT_FILEMODE_COMMIT));
+    var git_blob: c.git_oid = undefined;
+    try check(c.git_blob_create_from_buffer(&git_blob, source.repo, hex.ptr, hex.len));
+    try check(c.git_treebuilder_insert(null, builder, "reference.txt", &git_blob, c.GIT_FILEMODE_BLOB));
+    var source_tree_id: c.git_oid = undefined;
+    try check(c.git_treebuilder_write(&source_tree_id, builder));
+
+    var source_tree: ?*c.git_tree = null;
+    try check(c.git_tree_lookup(&source_tree, source.repo, &source_tree_id));
+    defer c.git_tree_free(source_tree);
+    var parent: ?*c.git_commit = null;
+    try check(c.git_commit_lookup(&parent, source.repo, &source.tip));
+    defer c.git_commit_free(parent);
+    var parents = [_]?*const c.git_commit{parent};
+    var sig: ?*c.git_signature = null;
+    try check(c.git_signature_new(&sig, "Auth", "auth@example.com", 1_600_000_001, 0));
+    defer c.git_signature_free(sig);
+    var source_head: c.git_oid = undefined;
+    try check(c.git_commit_create(&source_head, source.repo, "HEAD", sig, sig, null, "record dependency\n", source_tree, parents.len, &parents));
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+    const imported = try store.readChange(try importHead(&store, source.abs));
+    defer object.freeChange(alloc, imported);
+    const tree = try store.readTree(imported.tree);
+    defer object.freeTree(alloc, tree);
+    try testing.expectEqual(@as(usize, 2), tree.entries.len);
+    try testing.expectEqualStrings("dependency", tree.entries[0].path);
+    try testing.expectEqual(object.Mode.gitlink, tree.entries[0].mode);
+    const content = try store.readFileContent(tree.entries[0].blob);
+    defer alloc.free(content);
+    try testing.expectEqualStrings(hex, content);
+
+    try tmp.dir.createDirPath(io, "export");
+    const export_path = try tmp.dir.realPathFileAlloc(io, "export", alloc);
+    defer alloc.free(export_path);
+    try exportHead(&store, export_path);
+    var exported: ?*c.git_repository = null;
+    try check(c.git_repository_open(&exported, export_path.ptr));
+    defer c.git_repository_free(exported);
+    var exported_tree: ?*c.git_object = null;
+    try check(c.git_revparse_single(&exported_tree, exported, "HEAD^{tree}"));
+    defer c.git_object_free(exported_tree);
+    try testing.expect(c.git_oid_equal(c.git_object_id(exported_tree), &source_tree_id) != 0);
+}
+
 test "exportHead reproduces files, author and message in a git repo" {
     ensureInit();
     const io = std.testing.io;
@@ -3075,6 +3908,11 @@ test "pushRemote/pullRemote over file:// to a bare repo" {
     try testing.expectEqual(@as(usize, 2), ptree.entries.len);
 }
 
+test "embedded Git backend includes SSH transport" {
+    ensureInit();
+    try testing.expect(c.git_libgit2_features() & c.GIT_FEATURE_SSH != 0);
+}
+
 /// A store whose HEAD branch carries `states` saved changes over `files` paths,
 /// each state rewriting exactly one of them. Every state still records the FULL
 /// tree, which is what a naive export re-reads and re-compresses per state.
@@ -3239,6 +4077,69 @@ test "cloneGit populates the superdetermine ref" {
     const branch = try store.headBranch();
     defer alloc.free(branch);
     try testing.expect(store.refExists(branch));
+    const checked_out = try tmp.dir.readFileAlloc(io, "grrepo/clone/file.txt", alloc, .limited(32));
+    defer alloc.free(checked_out);
+    try testing.expectEqualStrings("cloned\n", checked_out);
+}
+
+test "bare Git import keeps complete SDT history after removing the transfer repository" {
+    ensureInit();
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try initGitOnMain(io, alloc, &tmp.dir, "source");
+    defer alloc.free(source.abs);
+    defer c.git_repository_free(source.repo);
+    _ = try commitOnto(source.repo, "refs/heads/topic/side", "file.txt", "side content\n", "side", &source.tip, 1_600_000_001);
+    const unused = "unreachable transport object";
+    var unused_id: c.git_oid = undefined;
+    try check(c.git_blob_create_from_buffer(&unused_id, source.repo, unused.ptr, unused.len));
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const transfer = try std.fs.path.join(alloc, &.{ root, "transfer" });
+    defer alloc.free(transfer);
+    const source_url = try std.fmt.allocPrint(alloc, "file://{s}", .{source.abs});
+    defer alloc.free(source_url);
+    try cloneBareSource(alloc, source_url, transfer, null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "transfer/file.txt", .{}));
+    {
+        const transfer_z = try alloc.dupeSentinel(u8, transfer, 0);
+        defer alloc.free(transfer_z);
+        var repository: ?*c.git_repository = null;
+        try check(c.git_repository_open(&repository, transfer_z.ptr));
+        defer c.git_repository_free(repository);
+        var database: ?*c.git_odb = null;
+        try check(c.git_repository_odb(&database, repository));
+        defer c.git_odb_free(database);
+        try testing.expect(c.git_odb_exists(database, &unused_id) != 0);
+    }
+
+    try tmp.dir.createDirPath(io, "native");
+    var native = try tmp.dir.openDir(io, "native", .{});
+    defer native.close(io);
+    {
+        var store = try Store.init(io, alloc, native);
+        defer store.deinit();
+        try importClonedHistory(&store, transfer, null);
+    }
+    try tmp.dir.deleteTree(io, "transfer");
+
+    var store = try Store.open(io, alloc, native);
+    defer store.deinit();
+    const side = try store.readChange(try store.readRef("topic/side"));
+    defer object.freeChange(alloc, side);
+    try testing.expectEqual(@as(usize, 1), side.parents.len);
+    try testing.expect(side.parents[0].eql(try store.readRef("main")));
+    const root_bytes = try store.readRaw(side.tree);
+    defer alloc.free(root_bytes);
+    try testing.expect(object.Directory.isEncoding(root_bytes));
+    const tree = try store.readTree(side.tree);
+    defer object.freeTree(alloc, tree);
+    const content = try store.readFileContent(tree.entries[0].blob);
+    defer alloc.free(content);
+    try testing.expectEqualStrings("side content\n", content);
 }
 
 /// Make an initial commit on `refs/heads/master` in a repo, returning its tip oid.
@@ -3260,6 +4161,56 @@ fn commitInitialMaster(repo: ?*c.git_repository, file_name: [*c]const u8, conten
     var commit_oid: c.git_oid = undefined;
     try check(c.git_commit_create(&commit_oid, repo, "refs/heads/master", sig, sig, null, "initial master\n", gtree, 0, null));
     return commit_oid;
+}
+
+test "colocated LFS scan keeps pointer blobs in nested trees" {
+    ensureInit();
+    const io = std.testing.io;
+    const alloc = testing.allocator;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(path);
+    var repo: ?*c.git_repository = null;
+    try check(c.git_repository_init(&repo, path.ptr, 1));
+    defer c.git_repository_free(repo);
+
+    const expected = repeat("0123456789abcdef", 4);
+    const pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:" ++ expected.* ++ "\nsize 2050\n";
+    const tip = try commitInitialMaster(repo, "pointer", pointer);
+    var commit: ?*c.git_commit = null;
+    try check(c.git_commit_lookup(&commit, repo, &tip));
+    defer c.git_commit_free(commit);
+    const child = c.git_commit_tree_id(commit);
+
+    var builder: ?*c.git_treebuilder = null;
+    try check(c.git_treebuilder_new(&builder, repo, null));
+    defer c.git_treebuilder_free(builder);
+    try check(c.git_treebuilder_insert(null, builder, "nested", child, c.GIT_FILEMODE_TREE));
+    const padding: [lfs.max_pointer_bytes]u8 = @splat('\n');
+    const oversized = pointer ++ padding;
+    var blob: c.git_oid = undefined;
+    try check(c.git_blob_create_from_buffer(&blob, repo, oversized.ptr, oversized.len));
+    try check(c.git_treebuilder_insert(null, builder, "large", &blob, c.GIT_FILEMODE_BLOB));
+    var root: c.git_oid = undefined;
+    try check(c.git_treebuilder_write(&root, builder));
+    var tree: ?*c.git_tree = null;
+    try check(c.git_tree_lookup(&tree, repo, &root));
+    defer c.git_tree_free(tree);
+
+    var odb: ?*c.git_odb = null;
+    try check(c.git_repository_odb(&odb, repo));
+    defer c.git_odb_free(odb);
+    var requests: std.ArrayList(lfs.Request) = .empty;
+    defer {
+        for (requests.items) |request| alloc.free(request.oid_hex);
+        requests.deinit(alloc);
+    }
+    try collectTreePointers(alloc, repo, odb, tree, &requests);
+    try testing.expectEqual(@as(usize, 1), requests.items.len);
+    try testing.expectEqualStrings(expected, requests.items[0].oid_hex);
+    try testing.expectEqual(@as(u64, 2050), requests.items[0].size);
 }
 
 test "exportHead lands on existing master branch and chains onto its tip" {
@@ -3618,6 +4569,135 @@ test "Git subtree memo owns paths and reuses only the same prefix" {
     try testing.expect(cached[1].blob.eql(files[1].blob));
 }
 
+test "encoded Git subtree memo keeps small runs across large replacements" {
+    const alloc = std.testing.allocator;
+    var memo: EncodedSubtreeMemo = .{};
+    defer memo.deinit(alloc);
+
+    const small_prefix = "small/";
+    const large_prefix = "large/";
+    const small = EncodedSubtreeKey.init(@splat(1), small_prefix);
+    const previous = EncodedSubtreeKey.init(@splat(2), large_prefix);
+    const next = EncodedSubtreeKey.init(@splat(3), large_prefix);
+    const large_bytes = try alloc.alloc(u8, EncodedSubtreeMemo.small_run_bytes);
+    defer alloc.free(large_bytes);
+    @memset(large_bytes, 1);
+
+    try memo.remember(alloc, small, small_prefix, "value", 2, 2);
+    try memo.remember(alloc, previous, large_prefix, large_bytes, 100, 100);
+    try memo.remember(alloc, next, large_prefix, large_bytes, 100, 49);
+    try std.testing.expect(memo.get(next, large_prefix) == null);
+    try std.testing.expect(memo.get(previous, large_prefix) != null);
+
+    try memo.remember(alloc, next, large_prefix, large_bytes, 100, 50);
+    try std.testing.expect(memo.get(previous, large_prefix) == null);
+    try std.testing.expectEqualSlices(u8, large_bytes, memo.get(next, large_prefix).?.bytes());
+    try std.testing.expectEqualStrings("value", memo.get(small, small_prefix).?.bytes());
+}
+
+test "encoded Git trees match flat trees across path collations and modes" {
+    ensureInit();
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try initGitOnMain(io, alloc, &tmp.dir, "source");
+    defer alloc.free(source.abs);
+    defer c.git_repository_free(source.repo);
+
+    var blob: c.git_oid = undefined;
+    const content = "sample\n";
+    try check(c.git_blob_create_from_buffer(&blob, source.repo, content.ptr, content.len));
+    var child: ?*c.git_treebuilder = null;
+    try check(c.git_treebuilder_new(&child, source.repo, null));
+    defer c.git_treebuilder_free(child);
+    try check(c.git_treebuilder_insert(null, child, "exec", &blob, c.GIT_FILEMODE_BLOB_EXECUTABLE));
+    try check(c.git_treebuilder_insert(null, child, "link", &blob, c.GIT_FILEMODE_LINK));
+    try check(c.git_treebuilder_insert(null, child, "module", &source.tip, c.GIT_FILEMODE_COMMIT));
+    var child_id: c.git_oid = undefined;
+    try check(c.git_treebuilder_write(&child_id, child));
+
+    var root: ?*c.git_treebuilder = null;
+    try check(c.git_treebuilder_new(&root, source.repo, null));
+    defer c.git_treebuilder_free(root);
+    for ([_][:0]const u8{ "x!", "x-", "x.", "x0", "x~" }) |name| {
+        try check(c.git_treebuilder_insert(null, root, name.ptr, &blob, c.GIT_FILEMODE_BLOB));
+    }
+    try check(c.git_treebuilder_insert(null, root, "x", &child_id, c.GIT_FILEMODE_TREE));
+    try check(c.git_treebuilder_insert(null, root, "y", &child_id, c.GIT_FILEMODE_TREE));
+    var root_id: c.git_oid = undefined;
+    try check(c.git_treebuilder_write(&root_id, root));
+    var git_tree: ?*c.git_tree = null;
+    try check(c.git_tree_lookup(&git_tree, source.repo, &root_id));
+    defer c.git_tree_free(git_tree);
+
+    var store = try Store.init(io, alloc, tmp.dir);
+    defer store.deinit();
+    var batch: ImportBatch = .{};
+    defer batch.deinit(alloc);
+    const files: ImportFileCtx = .{ .store = &store, .repo = source.repo, .lfs_session = null, .blobs = &batch.blobs };
+    const flat = try importFlatTree(files, git_tree, &batch);
+    const encoded = try importEncodedTree(files, git_tree, &batch);
+    try testing.expect(flat.id.eql(encoded.id));
+    const child_key = child_id.id[0..20].*;
+    try testing.expect(batch.encoded_subtrees.get(EncodedSubtreeKey.init(child_key, "x/"), "x/") != null);
+    try testing.expect(batch.encoded_subtrees.get(EncodedSubtreeKey.init(child_key, "y/"), "y/") != null);
+    const cached = try importEncodedTree(files, git_tree, &batch);
+    try testing.expect(flat.id.eql(cached.id));
+
+    const legacy_bytes = try store.readRaw(flat.id);
+    defer alloc.free(legacy_bytes);
+    var directories: ImportMemo = .empty;
+    defer directories.deinit(alloc);
+    const directory = try importDirectoryTree(files, git_tree, &directories, true);
+    try testing.expectEqual(@as(usize, 1), directories.count());
+    const directory_view = try store.readTree(directory.id);
+    defer object.freeTree(alloc, directory_view);
+    const directory_flat = try directory_view.encode(alloc);
+    defer alloc.free(directory_flat);
+    try testing.expectEqualSlices(u8, legacy_bytes, directory_flat);
+    const encoded_bytes = try store.readRaw(encoded.id);
+    defer alloc.free(encoded_bytes);
+    try testing.expectEqualSlices(u8, legacy_bytes, encoded_bytes);
+    const native_tree = try store.readTree(encoded.id);
+    defer object.freeTree(alloc, native_tree);
+    try testing.expectEqual(@as(usize, 11), native_tree.entries.len);
+    const paths = [_][]const u8{ "x!", "x-", "x.", "x/exec", "x/link", "x/module", "x0", "x~", "y/exec", "y/link", "y/module" };
+    for (paths, native_tree.entries) |expected, entry| try testing.expectEqualStrings(expected, entry.path);
+    try testing.expectEqual(object.Mode.executable, native_tree.entries[3].mode);
+    try testing.expectEqual(object.Mode.symlink, native_tree.entries[4].mode);
+    try testing.expectEqual(object.Mode.gitlink, native_tree.entries[5].mode);
+
+    const last = "100644 z\x00";
+    const first = "100644 a\x00";
+    var unordered: [last.len + 20 + first.len + 20]u8 = undefined;
+    @memcpy(unordered[0..last.len], last);
+    @memcpy(unordered[last.len..][0..20], blob.id[0..20]);
+    @memcpy(unordered[last.len + 20 ..][0..first.len], first);
+    @memcpy(unordered[last.len + 20 + first.len ..], blob.id[0..20]);
+    var odb: ?*c.git_odb = null;
+    try check(c.git_repository_odb(&odb, source.repo));
+    defer c.git_odb_free(odb);
+    var unordered_id: c.git_oid = undefined;
+    try check(c.git_odb_write(&unordered_id, odb, &unordered, unordered.len, c.GIT_OBJECT_TREE));
+    var unordered_tree: ?*c.git_tree = null;
+    try check(c.git_tree_lookup(&unordered_tree, source.repo, &unordered_id));
+    defer c.git_tree_free(unordered_tree);
+    try testing.expectError(error.NoncanonicalGitTree, importEncodedTree(files, unordered_tree, &batch));
+    const unordered_flat = try importFlatTree(files, unordered_tree, &batch);
+    var sig: ?*c.git_signature = null;
+    try check(c.git_signature_new(&sig, "Auth", "auth@example.com", 1_600_000_001, 0));
+    defer c.git_signature_free(sig);
+    var commit_id: c.git_oid = undefined;
+    try check(c.git_commit_create(&commit_id, source.repo, null, sig, sig, null, "unordered tree", unordered_tree, 0, null));
+    var commit: ?*c.git_commit = null;
+    try check(c.git_commit_lookup(&commit, source.repo, &commit_id));
+    defer c.git_commit_free(commit);
+    batch.encoded_trees = true;
+    const from_fallback = try importCommitTree(&store, source.repo, commit, null, &batch);
+    try testing.expect(unordered_flat.id.eql(from_fallback));
+}
+
 test "importHead brings full history with parent chain" {
     ensureInit();
     const io = std.testing.io;
@@ -3734,6 +4814,121 @@ test "importAll brings all branches and tags with history" {
     try testing.expect(tag_oid.eql(master_tip));
 }
 
+test "clone imports direct origin branches without changing local refs" {
+    ensureInit();
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try initGitOnMain(io, alloc, &tmp.dir, "source");
+    defer alloc.free(source.abs);
+    defer c.git_repository_free(source.repo);
+
+    _ = try commitOnto(source.repo, "refs/remotes/origin/main", "file.txt", "remote main\n", "remote main", &source.tip, 1_600_000_001);
+    const remote = try commitOnto(source.repo, "refs/remotes/origin/release/next", "file.txt", "next\n", "remote only", &source.tip, 1_600_000_002);
+    var symbolic: ?*c.git_reference = null;
+    try check(c.git_reference_symbolic_create(&symbolic, source.repo, "refs/remotes/origin/HEAD", "refs/remotes/origin/main", 0, null));
+    c.git_reference_free(symbolic);
+
+    try tmp.dir.createDirPath(io, "native");
+    var dir = try tmp.dir.openDir(io, "native", .{});
+    defer dir.close(io);
+    var st = try Store.init(io, alloc, dir);
+    defer st.deinit();
+    try importAll(&st, source.abs, null);
+    const main = try st.readRef("main");
+    try testing.expect(!st.refExists("release/next"));
+    try importClonedHistory(&st, source.abs, null);
+
+    try testing.expect(main.eql(try st.readRef("main")));
+    try testing.expect(!st.refExists("HEAD"));
+    const branch_names = try branches.list(&st, alloc);
+    defer {
+        for (branch_names) |name| alloc.free(name);
+        alloc.free(branch_names);
+    }
+    try testing.expectEqual(@as(usize, 2), branch_names.len);
+    var map = try Gitmap.load(&st);
+    defer map.deinit();
+    const next = try st.readRef("release/next");
+    try testing.expect(next.eql(map.lookupGr(&remote).?));
+    const change = try st.readChange(next);
+    defer object.freeChange(alloc, change);
+    try testing.expectEqualStrings("remote only", change.message);
+    try testing.expectEqual(@as(usize, 1), change.parents.len);
+    try testing.expect(main.eql(change.parents[0]));
+    var git_local: c.git_oid = undefined;
+    try testing.expectEqual(c.GIT_ENOTFOUND, c.git_reference_name_to_id(&git_local, source.repo, "refs/heads/release/next"));
+}
+
+test "parallel Git preindex keeps canonical blob ids and skips LFS smudging" {
+    ensureInit();
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = try initGitOnMain(io, alloc, &tmp.dir, "source");
+    defer alloc.free(source.abs);
+    defer c.git_repository_free(source.repo);
+    const path = try alloc.dupeSentinel(u8, source.abs, 0);
+    defer alloc.free(path);
+
+    var builder: ?*c.git_treebuilder = null;
+    try check(c.git_treebuilder_new(&builder, source.repo, null));
+    defer c.git_treebuilder_free(builder);
+    for (0..130) |i| {
+        var buf: [64]u8 = undefined;
+        const name = try std.mem.printSentinel(&buf, "file-{d:0>3}", .{i}, 0);
+        var blob: c.git_oid = undefined;
+        try check(c.git_blob_create_from_buffer(&blob, source.repo, name.ptr, name.len));
+        try check(c.git_treebuilder_insert(null, builder, name.ptr, &blob, c.GIT_FILEMODE_BLOB));
+    }
+    const pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:" ++ repeat("1", 64).* ++ "\nsize 42\n";
+    var pointer_id: c.git_oid = undefined;
+    try check(c.git_blob_create_from_buffer(&pointer_id, source.repo, pointer.ptr, pointer.len));
+    try check(c.git_treebuilder_insert(null, builder, "pointer", &pointer_id, c.GIT_FILEMODE_BLOB));
+    var tree_id: c.git_oid = undefined;
+    try check(c.git_treebuilder_write(&tree_id, builder));
+    var tree: ?*c.git_tree = null;
+    try check(c.git_tree_lookup(&tree, source.repo, &tree_id));
+    defer c.git_tree_free(tree);
+    var sig: ?*c.git_signature = null;
+    try check(c.git_signature_new(&sig, "Auth", "auth@example.com", 1_600_000_001, 0));
+    defer c.git_signature_free(sig);
+
+    var commits: [8]c.git_oid = undefined;
+    var prior = source.tip;
+    for (&commits) |*id| {
+        var parent: ?*c.git_commit = null;
+        try check(c.git_commit_lookup(&parent, source.repo, &prior));
+        defer c.git_commit_free(parent);
+        var parents = [_]?*const c.git_commit{parent};
+        try check(c.git_commit_create(id, source.repo, "refs/heads/main", sig, sig, null, "packed source", tree, 1, &parents));
+        prior = id.*;
+    }
+
+    var dir = try tmp.dir.openDir(io, "source", .{});
+    defer dir.close(io);
+    var st = try Store.init(io, alloc, dir);
+    defer st.deinit();
+    var batch: ImportBatch = .{};
+    defer batch.deinit(alloc);
+    try st.beginImportPack();
+    try preindexBlobs(&st, source.repo, path, &commits, &batch, true, null);
+    try st.finishImportPack();
+    if ((std.Thread.getCpuCount() catch 1) < 2) return error.SkipZigTest;
+    try testing.expectEqual(@as(usize, 130), batch.blobs.count());
+    try testing.expect(batch.blobs.get(pointer_id.id[0..20].*) == null);
+    const git_entry = c.git_tree_entry_byname(tree, "file-042");
+    try testing.expect(git_entry != null);
+    const git_id = c.git_tree_entry_id(git_entry).*.id[0..20].*;
+    const native = batch.blobs.get(git_id).?;
+    try testing.expect(native.eql(try st.hashFileContent("file-042")));
+    const bytes = try st.readFileContent(native);
+    defer alloc.free(bytes);
+    try testing.expectEqualStrings("file-042", bytes);
+}
+
 test "exportAll writes full history and multiple branches into fresh repo" {
     ensureInit();
     const io = std.testing.io;
@@ -3788,6 +4983,19 @@ test "exportAll writes full history and multiple branches into fresh repo" {
     }
     try store.updateRef("side", walk_oid);
 
+    const source = try store.readChange(last);
+    defer object.freeChange(alloc, source);
+    var tagged = source;
+    tagged.parents = &.{walk_oid};
+    tagged.change_id = @splat(8);
+    tagged.message = "tagged only\n";
+    const tag_id = try store.writeChange(tagged);
+    var tag_content: [Oid.len * 2 + 1]u8 = undefined;
+    _ = tag_id.toHex(&tag_content);
+    tag_content[tag_content.len - 1] = '\n';
+    try store.root.createDirPath(io, "refs/tags/releases");
+    try store.root.writeFile(io, .{ .sub_path = "refs/tags/releases/side", .data = &tag_content });
+
     // Export everything into a fresh git repo.
     try tmp.dir.createDirPath(io, "gitout");
     const abs = try tmp.dir.realPathFileAlloc(io, "gitout", alloc);
@@ -3835,6 +5043,64 @@ test "exportAll writes full history and multiple branches into fresh repo" {
     try check(c.git_commit_lookup(&side_commit, repo, &side_tip));
     defer c.git_commit_free(side_commit);
     try testing.expectEqualStrings("a\n", std.mem.span(c.git_commit_message(side_commit)));
+
+    var tag_tip: c.git_oid = undefined;
+    try check(c.git_reference_name_to_id(&tag_tip, repo, "refs/tags/releases/side"));
+    var tag_commit: ?*c.git_commit = null;
+    try check(c.git_commit_lookup(&tag_commit, repo, &tag_tip));
+    defer c.git_commit_free(tag_commit);
+    try testing.expectEqualStrings("tagged only\n", std.mem.span(c.git_commit_message(tag_commit)));
+    try testing.expectEqual(@as(c_uint, 1), c.git_commit_parentcount(tag_commit));
+    try testing.expect(c.git_oid_equal(c.git_commit_parent_id(tag_commit, 0), &side_tip) == 1);
+
+    exported_blobs = 0;
+    try exportAll(&store, abs);
+    try testing.expectEqual(@as(usize, 0), exported_blobs);
+}
+
+test "export preserves ancestry when projected Git ids differ from imported ids" {
+    ensureInit();
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const input = try initGitOnMain(io, alloc, &tmp.dir, "input");
+    defer alloc.free(input.abs);
+    defer c.git_repository_free(input.repo);
+
+    var initial: ?*c.git_commit = null;
+    try check(c.git_commit_lookup(&initial, input.repo, &input.tip));
+    defer c.git_commit_free(initial);
+    var tree: ?*c.git_tree = null;
+    try check(c.git_commit_tree(&tree, initial));
+    defer c.git_tree_free(tree);
+    var committer: ?*c.git_signature = null;
+    try check(c.git_signature_new(&committer, "Committer", "different@example.com", 1_600_000_000, 0));
+    defer c.git_signature_free(committer);
+    var changed_root: c.git_oid = undefined;
+    try check(c.git_commit_create(&changed_root, input.repo, null, c.git_commit_author(initial), committer, null, "root\n", tree, 0, null));
+    var main_ref: ?*c.git_reference = null;
+    try check(c.git_reference_create(&main_ref, input.repo, "refs/heads/main", &changed_root, 1, null));
+    c.git_reference_free(main_ref);
+    const head = try commitOnto(input.repo, "refs/heads/main", "added.txt", "contents\n", "top\n", &changed_root, 1_600_000_002);
+
+    const native = try tmp.dir.createDirPathOpen(io, "native", .{});
+    defer native.close(io);
+    var store = try Store.init(io, alloc, native);
+    defer store.deinit();
+    try importAll(&store, input.abs, null);
+    try tmp.dir.createDir(io, "output", .default_dir);
+    const output = try tmp.dir.realPathFileAlloc(io, "output", alloc);
+    defer alloc.free(output);
+    try exportAll(&store, output);
+
+    var projected: ?*c.git_repository = null;
+    try check(c.git_repository_open(&projected, output.ptr));
+    defer c.git_repository_free(projected);
+    var projected_head: c.git_oid = undefined;
+    try check(c.git_reference_name_to_id(&projected_head, projected, "refs/heads/main"));
+    try testing.expect(c.git_oid_equal(&projected_head, &head) == 0);
+    try testing.expectEqual(@as(usize, 2), try countCommitsFrom(projected, "refs/heads/main"));
 }
 
 /// Seed a git repo with an LFS-tracked file: `.gitattributes`, a pointer blob
@@ -4413,7 +5679,7 @@ test "fetchRemote picks a differently named remote branch" {
     var bare_repo: ?*c.git_repository = null;
     try check(c.git_repository_init(&bare_repo, bare_z.ptr, 1));
     defer c.git_repository_free(bare_repo);
-    _ = try commitInitialMaster(bare_repo, "seed.txt", "seed\n");
+    const seed = try commitInitialMaster(bare_repo, "seed.txt", "seed\n");
 
     const url = try std.fmt.allocPrint(alloc, "file://{s}", .{bare_abs});
     defer alloc.free(url);
@@ -4428,15 +5694,26 @@ test "fetchRemote picks a differently named remote branch" {
     defer alloc.free(branch);
     try testing.expectEqualStrings("main", branch);
 
+    const imported = try importRefChange(&store, bare_abs, "master");
     var incoming = try fetchRemoteTip(&store, url, null);
     defer incoming.deinit(alloc);
     try testing.expectEqualStrings("master", incoming.branch);
+    try testing.expect(imported.eql(incoming.tip));
     try testing.expect(!store.refExists("sdt-remote"));
     try testing.expect(!store.refExists("main"));
 
+    var name_buf: [128]u8 = undefined;
+    var hash_buf: [Oid.len * 2]u8 = undefined;
+    const mirror_ref = try std.fmt.bufPrint(&name_buf, "apricot-fetch-git-{s}/.git/refs/heads/master", .{Oid.ofBytes(url).toHex(&hash_buf)});
+    try testing.expectError(error.FileNotFound, store.root.access(io, mirror_ref, .{}));
+
+    _ = try commitOnto(bare_repo, "refs/heads/master", "seed.txt", "changed\n", "remote update\n", &seed, 1_700_000_200);
     var fetched = try fetchRemote(&store, url, null, "sdt-remote");
     defer fetched.deinit(alloc);
-    try testing.expect(fetched.tip.eql(incoming.tip));
+    const change = try store.readChange(fetched.tip);
+    defer object.freeChange(alloc, change);
+    try testing.expectEqual(@as(usize, 1), change.parents.len);
+    try testing.expect(change.parents[0].eql(incoming.tip));
     try testing.expectEqualStrings("master", fetched.branch);
     try testing.expect(store.refExists("sdt-remote"));
     try testing.expect(!store.refExists("main"));
@@ -4539,7 +5816,10 @@ test "lookupGitRef translates a git revision into an sdt change" {
     // missing ref.
     var master_tip: c.git_oid = undefined;
     try check(c.git_reference_name_to_id(&master_tip, repo, "refs/heads/master"));
-    _ = try commitOnto(repo, "refs/heads/other", "extra.txt", "extra\n", "git only\n", &master_tip, 1_700_000_300);
+    const other_tip = try commitOnto(repo, "refs/heads/other", "extra.txt", "extra\n", "git only\n", &master_tip, 1_700_000_300);
+    try testing.expectEqual(gitOidHex(&other_tip), (try resolveCommitHex(alloc, abs, "other")).?);
+    try testing.expectEqual(gitOidHex(&master_tip), (try resolveCommitHex(alloc, abs, "other~1")).?);
+    try testing.expectEqual(@as(?[40]u8, null), try resolveCommitHex(alloc, abs, "other^{tree}"));
     switch (lookupGitRef(&store, abs, "other")) {
         .unmapped => {},
         else => return error.TestUnexpectedResult,

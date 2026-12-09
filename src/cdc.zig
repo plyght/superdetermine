@@ -93,37 +93,34 @@ pub const Chunker = struct {
             return .{ .offset = start, .len = remaining };
         }
 
-        var end = self.min_size;
-        var normal = self.normal_size;
-        if (remaining < normal) normal = remaining;
-        var limit = self.max_size;
-        if (remaining < limit) limit = remaining;
-
+        const normal = @min(remaining, self.normal_size);
+        const limit = @min(remaining, self.max_size);
         var fp: u64 = 0;
         const buf = self.data[start..][0..limit];
-        const g = self.gear;
-        var i: usize = self.min_size;
 
         // Region 1: below the average size, use the stricter mask.
-        while (i < normal) : (i += 1) {
-            fp = (fp << 1) +% g[buf[i]];
-            if ((fp & self.mask_s) == 0) {
-                self.pos = start + i + 1;
-                return .{ .offset = start, .len = i + 1 };
-            }
-        }
+        const early = findBoundary(buf, self.gear, self.min_size, normal, self.mask_s, &fp);
         // Region 2: past the average size, use the looser mask.
-        while (i < limit) : (i += 1) {
-            fp = (fp << 1) +% g[buf[i]];
-            if ((fp & self.mask_l) == 0) {
-                self.pos = start + i + 1;
-                return .{ .offset = start, .len = i + 1 };
-            }
-        }
+        const len = early orelse findBoundary(buf, self.gear, normal, limit, self.mask_l, &fp) orelse limit;
+        self.pos = start + len;
+        return .{ .offset = start, .len = len };
+    }
 
-        _ = &end;
-        self.pos = start + limit;
-        return .{ .offset = start, .len = limit };
+    fn findBoundary(buf: []const u8, gear: *const GearTable, start: usize, end: usize, mask: u64, state: *u64) ?usize {
+        var fp = state.*;
+        var i = start;
+        while (i + 1 < end) : (i += 2) {
+            const first = gear[buf[i]];
+            if ((((fp << 1) +% first) & mask) == 0) return i + 1;
+            fp = (fp << 2) +% (first << 1) +% gear[buf[i + 1]];
+            if ((fp & mask) == 0) return i + 2;
+        }
+        if (i < end) {
+            fp = (fp << 1) +% gear[buf[i]];
+            if ((fp & mask) == 0) return i + 1;
+        }
+        state.* = fp;
+        return null;
     }
 };
 

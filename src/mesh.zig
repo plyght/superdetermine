@@ -347,7 +347,7 @@ pub const Listener = struct {
 
 const OidSet = std.AutoHashMapUnmanaged([Oid.len]u8, void);
 
-const NodeKind = enum { change, tree, blob, chunk, operation, view };
+const NodeKind = enum { change, tree, directory, blob, chunk, operation, view };
 
 const Node = struct {
     id: Oid,
@@ -358,6 +358,8 @@ const Node = struct {
     }
 };
 
+const NodeSet = std.AutoHashMapUnmanaged(Node, void);
+
 /// One traversal's answer: what is missing, what metadata was walked through,
 /// and what bulk content hangs off it.
 pub const Walk = struct {
@@ -366,6 +368,8 @@ pub const Walk = struct {
     /// here cannot be walked through, so its children appear only after it
     /// arrives.
     missing: []Oid,
+    missing_metadata: bool = false,
+    has_directories: bool = false,
     /// Changes, trees, operations and views this peer holds and had not settled
     /// before. Small, and the part worth pushing without being asked.
     meta: []Oid,
@@ -405,8 +409,9 @@ pub const Frontier = struct {
     alloc: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
     present: OidSet = .empty,
-    settled: OidSet = .empty,
+    settled: NodeSet = .empty,
     thin: bool = false,
+    has_directories: bool = false,
 
     pub fn init(io: std.Io, alloc: std.mem.Allocator) Frontier {
         return .{ .io = io, .alloc = alloc };
@@ -470,16 +475,29 @@ pub const Frontier = struct {
         changes: []const Oid,
         ops: []const Oid,
     ) !Walk {
+        return self.walkWith(st, changes, ops, true);
+    }
+
+    fn walkWith(
+        self: *Frontier,
+        st: *Store,
+        changes: []const Oid,
+        ops: []const Oid,
+        settle: bool,
+    ) !Walk {
         const alloc = self.alloc;
 
         self.lock();
         defer self.unlock();
 
-        var seen: OidSet = .empty;
+        var seen: NodeSet = .empty;
         defer seen.deinit(alloc);
 
         var missing: std.ArrayList(Oid) = .empty;
         errdefer missing.deinit(alloc);
+        var missing_ids: OidSet = .empty;
+        defer missing_ids.deinit(alloc);
+        var missing_metadata = false;
         var meta: std.ArrayList(Oid) = .empty;
         errdefer meta.deinit(alloc);
         var bulk: std.ArrayList(Oid) = .empty;
@@ -495,10 +513,11 @@ pub const Frontier = struct {
         }
 
         while (stack.pop()) |node| {
-            if (self.settled.contains(node.id.bytes)) continue;
-            if ((try seen.getOrPut(alloc, node.id.bytes)).found_existing) continue;
+            if (self.settled.contains(node)) continue;
+            if ((try seen.getOrPut(alloc, node)).found_existing) continue;
             if (!self.present.contains(node.id.bytes)) {
-                try missing.append(alloc, node.id);
+                if (!(try missing_ids.getOrPut(alloc, node.id.bytes)).found_existing) try missing.append(alloc, node.id);
+                missing_metadata = missing_metadata or !node.bulk();
                 continue;
             }
             if (node.bulk()) {
@@ -517,11 +536,34 @@ pub const Frontier = struct {
                     }
                     try stack.append(alloc, .{ .id = ch.tree, .kind = .tree });
                 },
-                .tree => {
-                    const t = st.readTree(node.id) catch continue;
-                    defer object.freeTree(st.alloc, t);
-                    for (t.entries) |e| {
-                        try stack.append(alloc, .{ .id = e.blob, .kind = .blob });
+                .tree, .directory => {
+                    const raw = st.readRawLocal(node.id) catch |err| switch (err) {
+                        Store.Error.ObjectNotFound => {
+                            _ = meta.pop();
+                            _ = self.present.remove(node.id.bytes);
+                            if (!(try missing_ids.getOrPut(alloc, node.id.bytes)).found_existing) try missing.append(alloc, node.id);
+                            missing_metadata = true;
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    defer st.alloc.free(raw);
+                    if (object.Directory.isEncoding(raw)) {
+                        if (!Oid.ofBytes(raw).eql(node.id)) return Store.Error.CorruptObject;
+                        self.has_directories = true;
+                        const other_kind: NodeKind = if (node.kind == .tree) .directory else .tree;
+                        try seen.put(alloc, .{ .id = node.id, .kind = other_kind }, {});
+                        var entries = try object.Directory.Iterator.init(raw);
+                        while (try entries.next()) |entry| {
+                            try stack.append(alloc, .{ .id = entry.id, .kind = if (entry.mode == null) .directory else .blob });
+                        }
+                    } else {
+                        if (node.kind == .directory) return Store.Error.CorruptObject;
+                        const t = try object.Tree.decode(st.alloc, raw);
+                        defer object.freeTree(st.alloc, t);
+                        for (t.entries) |e| {
+                            try stack.append(alloc, .{ .id = e.blob, .kind = .blob });
+                        }
                     }
                 },
                 .blob => {
@@ -553,12 +595,17 @@ pub const Frontier = struct {
         // Settling on a walk that found a gap would claim a subtree is whole
         // when a later arrival is still owed, and nothing would ever go back to
         // check. So a partial walk settles nothing and pays to walk again.
-        if (missing.items.len == 0) {
-            for (meta.items) |o| try self.settled.put(alloc, o.bytes, {});
+        if (settle and missing.items.len == 0) {
+            var nodes = seen.keyIterator();
+            while (nodes.next()) |node| {
+                if (!node.bulk()) try self.settled.put(alloc, node.*, {});
+            }
         }
 
         return .{
             .missing = try missing.toOwnedSlice(alloc),
+            .missing_metadata = missing_metadata,
+            .has_directories = self.has_directories,
             .meta = try meta.toOwnedSlice(alloc),
             .bulk = try bulk.toOwnedSlice(alloc),
         };
@@ -1156,6 +1203,7 @@ pub const Link = struct {
     conn: *wormhole.Conn,
     wire: sync.Wire,
     peer: PeerId,
+    peer_directories: bool = false,
     send_mutex: std.Io.Mutex = .init,
     alive: std.atomic.Value(bool) = .init(true),
     thread: ?std.Thread = null,
@@ -1245,6 +1293,7 @@ pub const Link = struct {
             try self.send(.{ .want = w.missing });
             return;
         }
+        if (w.missing_metadata) return;
         try self.mesh.absorbHeads(self.peer_ops);
     }
 
@@ -1582,7 +1631,16 @@ pub const Mesh = struct {
         return h.finalOid();
     }
 
-    fn broadcast(self: *Mesh, frame: Frame) void {
+    fn hasLegacyLink(self: *Mesh) bool {
+        self.lockLinks();
+        defer self.unlockLinks();
+        for (self.links.items) |link| {
+            if (link.alive.load(.acquire) and !link.peer_directories) return true;
+        }
+        return false;
+    }
+
+    fn broadcast(self: *Mesh, frame: Frame, directory_capability_required: bool) void {
         self.lockLinks();
         const snapshot = self.alloc.dupe(*Link, self.links.items) catch {
             self.unlockLinks();
@@ -1593,6 +1651,7 @@ pub const Mesh = struct {
 
         for (snapshot) |l| {
             if (!l.alive.load(.acquire)) continue;
+            if (directory_capability_required and !l.peer_directories) continue;
             l.send(frame) catch l.alive.store(false, .release);
         }
     }
@@ -1622,21 +1681,24 @@ pub const Mesh = struct {
         }
 
         var clean = true;
-        if (with_objects) {
-            var w = try self.frontier.walk(self.st, roots.tips, roots.ops);
+        var directory_capability_required = true;
+        if (with_objects or self.hasLegacyLink()) {
+            var w = try self.frontier.walkWith(self.st, roots.tips, roots.ops, with_objects);
             defer w.deinit(alloc);
-            clean = w.missing.len == 0;
-
-            var budget = self.opts.push_budget;
-            try self.pack(&raws, w.meta, null);
-            try self.pack(&raws, w.bulk, &budget);
+            directory_capability_required = w.has_directories or w.missing_metadata;
+            if (with_objects) {
+                clean = w.missing.len == 0;
+                var budget = self.opts.push_budget;
+                try self.pack(&raws, w.meta, null);
+                try self.pack(&raws, w.bulk, &budget);
+            }
         }
 
         self.broadcast(.{ .update = .{
             .refs = tips.items,
             .ops = roots.ops,
             .objects = raws.items,
-        } });
+        } }, directory_capability_required);
         return clean;
     }
 
@@ -1671,7 +1733,7 @@ pub const Mesh = struct {
         const lines = (try self.verdicts.unshared(self.st, self.alloc)) orelse return;
         defer self.alloc.free(lines);
         if (lines.len == 0) return;
-        self.broadcast(.{ .verdicts = lines });
+        self.broadcast(.{ .verdicts = lines }, false);
     }
 
     fn parsePeerId(hex: []const u8) ?PeerId {
@@ -1742,6 +1804,7 @@ pub const Mesh = struct {
         if (std.mem.eql(u8, &peer, &self.me)) return Error.SelfConnection;
         if (self.alreadyLinked(peer)) return Error.SelfConnection;
         link.peer = peer;
+        link.peer_directories = report.peer_directories;
 
         // The reconcile wrote objects straight into the store, and settling the
         // walk over what is now held is what stops the first gossip update from
@@ -1977,7 +2040,7 @@ pub const Mesh = struct {
                 last_heartbeat = now;
                 _ = self.pushUpdate(false) catch {};
                 const us: u64 = @intCast(@divTrunc(std.Io.Clock.now(.real, io).nanoseconds, 1000));
-                self.broadcast(.{ .ping = us });
+                self.broadcast(.{ .ping = us }, false);
             }
             // Refresh the roster when the room changes shape, and otherwise at
             // the heartbeat. Writing it every tick would be forty tiny writes a
@@ -2585,6 +2648,62 @@ test "a walk over roots this store lacks names them and settles nothing" {
     var again = try f.walk(&st, &.{absent}, &.{});
     defer again.deinit(alloc);
     try testing.expectEqual(@as(usize, 1), again.missing.len);
+}
+
+test "a mesh walk waits for nested directory metadata and then prunes the complete tree" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var st = try Store.init(io, alloc, tmp.dir);
+    defer st.deinit();
+
+    const content = "directory file content";
+    const blob = try st.writeFileContent(content);
+    const leaf = try st.writeDirectory(&.{.{ .name = "file.txt", .mode = .regular, .id = blob }});
+    const inner = try st.writeDirectory(&.{.{ .name = "nested", .mode = null, .id = leaf }});
+    const root = try st.writeDirectory(&.{
+        .{ .name = "alias", .mode = null, .id = inner },
+        .{ .name = "outer", .mode = null, .id = inner },
+    });
+    const tip = try st.writeChange(.{
+        .tree = root,
+        .parents = &.{},
+        .change_id = @splat(1),
+        .timestamp = 1,
+        .tz_offset_min = 0,
+        .author = "Author",
+        .message = "native directory fixture",
+    });
+
+    var frontier = Frontier.init(io, alloc);
+    defer frontier.deinit();
+    try frontier.seed(&st);
+
+    const raw = try st.readRawLocal(leaf);
+    defer alloc.free(raw);
+    try st.deleteRaw(leaf);
+    var short_walk = try frontier.walk(&st, &.{tip}, &.{});
+    defer short_walk.deinit(alloc);
+    try testing.expectEqualSlices(Oid, &.{leaf}, short_walk.missing);
+    try testing.expect(short_walk.missing_metadata);
+    try testing.expectEqual(@as(usize, 0), frontier.settled.count());
+    try testing.expect(!frontier.holds(leaf));
+
+    try st.writeRawMatching(leaf, raw);
+    try frontier.note(leaf);
+    var complete = try frontier.walk(&st, &.{tip}, &.{});
+    defer complete.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), complete.missing.len);
+    try testing.expect(!complete.missing_metadata);
+    try testing.expectEqualSlices(Oid, &.{ tip, root, inner, leaf }, complete.meta);
+    try testing.expectEqualSlices(Oid, &.{ blob, Oid.ofBytes(content) }, complete.bulk);
+
+    var again = try frontier.walk(&st, &.{tip}, &.{});
+    defer again.deinit(alloc);
+    try testing.expectEqual(@as(usize, 0), again.missing.len);
+    try testing.expectEqual(@as(usize, 0), again.meta.len);
+    try testing.expectEqual(@as(usize, 0), again.bulk.len);
 }
 
 test "verdict lines merge once, and junk is not written into the log" {

@@ -6,6 +6,7 @@ const opdag = @import("opdag.zig");
 const live = @import("live.zig");
 const wormhole = @import("wormhole.zig");
 const discovery = @import("discovery.zig");
+const branches = @import("branches.zig");
 const store_mod = @import("store.zig");
 const Store = store_mod.Store;
 const Oid = oid.Oid;
@@ -47,6 +48,8 @@ pub const Error = error{
     ScopeMismatch,
     TooManyRounds,
     NoPortAvailable,
+    UnsupportedDirectoryTree,
+    IncompleteTree,
 };
 
 pub const Options = struct {
@@ -75,6 +78,7 @@ pub const Report = struct {
     view: Oid = Oid.zero(),
     /// The merge operation this end wrote, if the heads had diverged.
     merge_op: ?Oid = null,
+    peer_directories: bool = false,
 
     pub fn deinit(self: Report, alloc: std.mem.Allocator) void {
         alloc.free(self.peer);
@@ -178,6 +182,14 @@ fn appendUnique(alloc: std.mem.Allocator, list: *std.ArrayList(Oid), o: Oid) !vo
 /// negotiation: the store is the index, so nothing has to be kept in sync with
 /// it and a store repaired by hand advertises the truth on the next run.
 pub fn objectIds(st: *Store, alloc: std.mem.Allocator) ![]Oid {
+    return storeObjectIds(st, alloc, true);
+}
+
+pub fn looseObjectIds(st: *Store, alloc: std.mem.Allocator) ![]Oid {
+    return storeObjectIds(st, alloc, false);
+}
+
+fn storeObjectIds(st: *Store, alloc: std.mem.Allocator, include_packs: bool) ![]Oid {
     var list: std.ArrayList(Oid) = .empty;
     errdefer list.deinit(alloc);
 
@@ -210,9 +222,20 @@ pub fn objectIds(st: *Store, alloc: std.mem.Allocator) ![]Oid {
         }
     } else |_| {}
 
-    const out = try list.toOwnedSlice(alloc);
-    std.mem.sort(Oid, out, {}, oidLessThan);
-    return out;
+    if (include_packs) {
+        const packed_ids = try st.packedIds();
+        defer st.alloc.free(packed_ids);
+        try list.appendSlice(alloc, packed_ids);
+    }
+    std.mem.sort(Oid, list.items, {}, oidLessThan);
+    var unique: usize = 0;
+    for (list.items) |id| {
+        if (unique > 0 and list.items[unique - 1].eql(id)) continue;
+        list.items[unique] = id;
+        unique += 1;
+    }
+    list.shrinkRetainingCapacity(unique);
+    return list.toOwnedSlice(alloc);
 }
 
 pub fn localRefs(st: *Store, alloc: std.mem.Allocator) ![]live.RefAdvert {
@@ -222,18 +245,17 @@ pub fn localRefs(st: *Store, alloc: std.mem.Allocator) ![]live.RefAdvert {
         list.deinit(alloc);
     }
 
-    if (st.root.openDir(st.io, "refs/heads", .{ .iterate = true })) |*d_const| {
-        var d = d_const.*;
-        defer d.close(st.io);
-        var it = d.iterate();
-        while (try it.next(st.io)) |entry| {
-            if (entry.kind != .file) continue;
-            const tip = st.readRef(entry.name) catch continue;
-            const name = try alloc.dupe(u8, entry.name);
-            errdefer alloc.free(name);
-            try list.append(alloc, .{ .name = name, .tip = tip });
-        }
-    } else |_| {}
+    const names = try branches.list(st, alloc);
+    defer {
+        for (names) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    for (names) |branch| {
+        const tip = st.readRef(branch) catch continue;
+        const name = try alloc.dupe(u8, branch);
+        errdefer alloc.free(name);
+        try list.append(alloc, .{ .name = name, .tip = tip });
+    }
     return list.toOwnedSlice(alloc);
 }
 
@@ -250,11 +272,12 @@ fn tipsOf(alloc: std.mem.Allocator, refs: []const live.RefAdvert) ![]Oid {
 
 // --- the reachable closure ---
 
-const NodeKind = enum { change, tree, blob, chunk, operation, view };
+const NodeKind = enum { change, tree, directory, blob, chunk, operation, view };
 
 const Node = struct {
     id: Oid,
     kind: NodeKind,
+    scope_offset: ?usize = 0,
 };
 
 pub const Closure = struct {
@@ -264,10 +287,13 @@ pub const Closure = struct {
     /// an absent object cannot be walked through, so its children only become
     /// visible on the round after it arrives.
     missing: []Oid,
+    missing_trees: []Oid,
+    has_directories: bool,
 
     pub fn deinit(self: Closure, alloc: std.mem.Allocator) void {
         alloc.free(self.have);
         alloc.free(self.missing);
+        alloc.free(self.missing_trees);
     }
 };
 
@@ -298,11 +324,19 @@ pub fn closureWith(
 ) !Closure {
     var seen = OidSet.init(alloc);
     defer seen.deinit();
+    const TreeVisit = struct { id: [Oid.len]u8, scope_offset: ?usize, child: bool };
+    var trees = std.AutoHashMap(TreeVisit, void).init(alloc);
+    defer trees.deinit();
+    var missing_tree_ids = OidSet.init(alloc);
+    defer missing_tree_ids.deinit();
 
     var have: std.ArrayList(Oid) = .empty;
     errdefer have.deinit(alloc);
     var missing: std.ArrayList(Oid) = .empty;
     errdefer missing.deinit(alloc);
+    var missing_trees: std.ArrayList(Oid) = .empty;
+    errdefer missing_trees.deinit(alloc);
+    var has_directories = false;
 
     var stack: std.ArrayList(Node) = .empty;
     defer stack.deinit(alloc);
@@ -314,12 +348,22 @@ pub fn closureWith(
     }
 
     while (stack.pop()) |node| {
-        if ((try seen.getOrPut(node.id.bytes)).found_existing) continue;
+        const is_tree = node.kind == .tree or node.kind == .directory;
+        if (is_tree and (try trees.getOrPut(.{
+            .id = node.id.bytes,
+            .scope_offset = node.scope_offset,
+            .child = node.kind == .directory,
+        })).found_existing) continue;
+        const first = !(try seen.getOrPut(node.id.bytes)).found_existing;
+        if (!first and !is_tree) continue;
         if (!st.has(node.id)) {
-            try missing.append(alloc, node.id);
+            if (first) try missing.append(alloc, node.id);
+            if (is_tree and !(try missing_tree_ids.getOrPut(node.id.bytes)).found_existing) {
+                try missing_trees.append(alloc, node.id);
+            }
             continue;
         }
-        try have.append(alloc, node.id);
+        if (first) try have.append(alloc, node.id);
 
         switch (node.kind) {
             .chunk => {},
@@ -331,12 +375,36 @@ pub fn closureWith(
                 }
                 try stack.append(alloc, .{ .id = ch.tree, .kind = .tree });
             },
-            .tree => {
-                const t = st.readTree(node.id) catch continue;
-                defer object.freeTree(st.alloc, t);
-                for (t.entries) |e| {
-                    if (!std.mem.startsWith(u8, e.path, prefix)) continue;
-                    try stack.append(alloc, .{ .id = e.blob, .kind = .blob });
+            .tree, .directory => {
+                const raw = try st.readRawLocal(node.id);
+                defer st.alloc.free(raw);
+                if (object.Directory.isEncoding(raw)) {
+                    if (!Oid.ofBytes(raw).eql(node.id)) return Store.Error.CorruptObject;
+                    has_directories = true;
+                    var entries = try object.Directory.Iterator.init(raw);
+                    const scope = if (node.scope_offset) |off| prefix[off..] else null;
+                    while (try entries.next()) |entry| {
+                        if (entry.mode == null) {
+                            try stack.append(alloc, .{
+                                .id = entry.id,
+                                .kind = .directory,
+                                .scope_offset = if (scope) |p| childScope(prefix, p, entry.name) else null,
+                            });
+                        } else if (scope) |p| {
+                            if (std.mem.startsWith(u8, entry.name, p)) {
+                                try stack.append(alloc, .{ .id = entry.id, .kind = .blob });
+                            }
+                        }
+                    }
+                } else {
+                    if (node.kind == .directory) return Store.Error.CorruptObject;
+                    const tree = try object.Tree.decode(st.alloc, raw);
+                    defer object.freeTree(st.alloc, tree);
+                    for (tree.entries) |entry| {
+                        if (std.mem.startsWith(u8, entry.path, prefix)) {
+                            try stack.append(alloc, .{ .id = entry.blob, .kind = .blob });
+                        }
+                    }
                 }
             },
             .blob => {
@@ -368,9 +436,17 @@ pub fn closureWith(
     const have_out = try have.toOwnedSlice(alloc);
     errdefer alloc.free(have_out);
     const missing_out = try missing.toOwnedSlice(alloc);
+    errdefer alloc.free(missing_out);
+    const missing_trees_out = try missing_trees.toOwnedSlice(alloc);
     std.mem.sort(Oid, have_out, {}, oidLessThan);
     std.mem.sort(Oid, missing_out, {}, oidLessThan);
-    return .{ .have = have_out, .missing = missing_out };
+    return .{ .have = have_out, .missing = missing_out, .missing_trees = missing_trees_out, .has_directories = has_directories };
+}
+
+fn childScope(prefix: []const u8, remaining: []const u8, name: []const u8) ?usize {
+    if (std.mem.startsWith(u8, name, remaining)) return prefix.len;
+    if (!std.mem.startsWith(u8, remaining, name) or remaining[name.len] != '/') return null;
+    return prefix.len - remaining.len + name.len + 1;
 }
 
 /// The objects this end should hand over: everything reachable from its own
@@ -391,6 +467,17 @@ pub fn objectsToSendWith(
     prefix: []const u8,
     chunks: bool,
 ) ![]Oid {
+    return objectsToSendWithCapability(st, alloc, peer_objects, prefix, chunks, true);
+}
+
+fn objectsToSendWithCapability(
+    st: *Store,
+    alloc: std.mem.Allocator,
+    peer_objects: []const Oid,
+    prefix: []const u8,
+    chunks: bool,
+    peer_directories: bool,
+) ![]Oid {
     const refs = try localRefs(st, alloc);
     defer freeRefs(alloc, refs);
     const tips = try tipsOf(alloc, refs);
@@ -400,6 +487,8 @@ pub fn objectsToSendWith(
 
     const c = try closureWith(st, alloc, tips, ops, prefix, chunks);
     defer c.deinit(alloc);
+    if (c.has_directories and !peer_directories) return Error.UnsupportedDirectoryTree;
+    if (c.missing_trees.len != 0) return Error.IncompleteTree;
 
     var theirs = OidSet.init(alloc);
     defer theirs.deinit();
@@ -434,6 +523,7 @@ pub fn missingForWith(
 ) ![]Oid {
     const c = try closureWith(st, alloc, peer_tips, peer_heads, prefix, chunks);
     defer alloc.free(c.have);
+    defer alloc.free(c.missing_trees);
     return c.missing;
 }
 
@@ -566,6 +656,7 @@ const Party = struct {
     received: usize = 0,
     thin: bool = false,
     peer_thin: bool = false,
+    peer_directories: bool = false,
 
     fn init(st: *Store, alloc: std.mem.Allocator, wire: *Wire, scope: []const u8) Party {
         return .{
@@ -582,12 +673,15 @@ const Party = struct {
     }
 
     fn wants(self: *Party, tips: []const Oid, heads: []const Oid) ![]Oid {
-        const raw = try missingForWith(self.st, self.alloc, tips, heads, self.scope, !self.thin);
-        defer self.alloc.free(raw);
+        const reachable = try closureWith(self.st, self.alloc, tips, heads, self.scope, !self.thin);
+        defer reachable.deinit(self.alloc);
+        for (reachable.missing_trees) |id| {
+            if (self.refused.contains(id.bytes)) return Error.IncompleteTree;
+        }
 
         var out: std.ArrayList(Oid) = .empty;
         errdefer out.deinit(self.alloc);
-        for (raw) |o| {
+        for (reachable.missing) |o| {
             if (!self.refused.contains(o.bytes)) try out.append(self.alloc, o);
         }
         return out.toOwnedSlice(self.alloc);
@@ -615,7 +709,7 @@ const Party = struct {
     }
 
     fn bulk(self: *Party, peer_objects: []const Oid) ![]Oid {
-        return objectsToSendWith(self.st, self.alloc, peer_objects, self.scope, !self.peer_thin);
+        return objectsToSendWithCapability(self.st, self.alloc, peer_objects, self.scope, !self.peer_thin, self.peer_directories);
     }
 
     fn sendPack(self: *Party, ids: []const Oid) !void {
@@ -696,6 +790,7 @@ pub fn initiate(st: *Store, alloc: std.mem.Allocator, wire: *Wire, opts: Options
         .scope = opts.scope,
         .writer = true,
         .thin = opts.thin,
+        .directories = true,
     } });
 
     const hello = try wire.expect(alloc, .hello);
@@ -704,6 +799,7 @@ pub fn initiate(st: *Store, alloc: std.mem.Allocator, wire: *Wire, opts: Options
     if (!std.mem.eql(u8, hello.hello.scope, opts.scope)) return Error.ScopeMismatch;
 
     var report = Report{};
+    report.peer_directories = hello.hello.directories;
     report.peer = try alloc.dupe(u8, hello.hello.peer);
     errdefer alloc.free(report.peer);
     report.scope = try alloc.dupe(u8, opts.scope);
@@ -713,6 +809,7 @@ pub fn initiate(st: *Store, alloc: std.mem.Allocator, wire: *Wire, opts: Options
     defer party.deinit();
     party.thin = opts.thin;
     party.peer_thin = hello.hello.thin;
+    party.peer_directories = hello.hello.directories;
 
     try party.sendInventory();
     const inv = try takeInventory(alloc, wire);
@@ -778,6 +875,7 @@ pub fn respond(st: *Store, alloc: std.mem.Allocator, wire: *Wire, opts: Options)
     if (hello.hello.version != protocol_version) return Error.VersionMismatch;
 
     var report = Report{};
+    report.peer_directories = hello.hello.directories;
     report.peer = try alloc.dupe(u8, hello.hello.peer);
     errdefer alloc.free(report.peer);
     report.scope = try alloc.dupe(u8, hello.hello.scope);
@@ -789,12 +887,14 @@ pub fn respond(st: *Store, alloc: std.mem.Allocator, wire: *Wire, opts: Options)
         .scope = report.scope,
         .writer = false,
         .thin = opts.thin,
+        .directories = true,
     } });
 
     var party = Party.init(st, alloc, wire, report.scope);
     defer party.deinit();
     party.thin = opts.thin;
     party.peer_thin = hello.hello.thin;
+    party.peer_directories = hello.hello.directories;
 
     const inv = try takeInventory(alloc, wire);
     const peer = PeerState{
@@ -1210,6 +1310,58 @@ test "a prefix scope keeps the other subtree out of the closure" {
     try testing.expectEqual(@as(usize, 0), scoped.missing.len);
 }
 
+test "directory sync retains all metadata and selects leaves at a shared mount" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var st = try Store.init(io, alloc, tmp.dir);
+    defer st.deinit();
+
+    const selected = try st.writeFileContent("selected");
+    const omitted = try st.writeFileContent("omitted");
+    const nested = try st.writeDirectory(&.{.{ .name = "data", .mode = .regular, .id = selected }});
+    const shared = try st.writeDirectory(&.{.{ .name = "nested", .mode = null, .id = nested }});
+    const other = try st.writeDirectory(&.{.{ .name = "unselected", .mode = .regular, .id = omitted }});
+    const root = try st.writeDirectory(&.{
+        .{ .name = "other", .mode = null, .id = other },
+        .{ .name = "selected", .mode = null, .id = shared },
+        .{ .name = "spare", .mode = null, .id = shared },
+    });
+    const tip = try st.writeChange(.{
+        .tree = root,
+        .parents = &.{},
+        .change_id = @splat(1),
+        .timestamp = 1,
+        .tz_offset_min = 0,
+        .author = "A <a@example.test>",
+        .message = "directory history",
+    });
+    try st.updateRef("main", tip);
+
+    const scope = "selected/nested/da";
+    const closed = try closureWith(&st, alloc, &.{tip}, &.{}, scope, false);
+    defer closed.deinit(alloc);
+    const expected = [_]Oid{ tip, root, other, shared, nested, selected };
+    try testing.expectEqual(expected.len, closed.have.len);
+    for (expected) |id| {
+        for (closed.have) |held| {
+            if (held.eql(id)) break;
+        } else return error.TestUnexpectedResult;
+    }
+    try testing.expect(closed.has_directories);
+    try testing.expectEqual(@as(usize, 0), closed.missing.len);
+    try testing.expectError(Error.UnsupportedDirectoryTree, objectsToSendWithCapability(&st, alloc, &.{}, "", true, false));
+
+    try st.deleteRaw(nested);
+    const incomplete = try closureWith(&st, alloc, &.{tip}, &.{}, scope, false);
+    defer incomplete.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), incomplete.missing.len);
+    try testing.expectEqual(@as(usize, 1), incomplete.missing_trees.len);
+    try testing.expect(incomplete.missing_trees[0].eql(nested));
+    try testing.expectError(Error.IncompleteTree, objectsToSendWithCapability(&st, alloc, &.{}, scope, false, true));
+}
+
 const Side = struct {
     st: *Store,
     opts: Options,
@@ -1402,6 +1554,52 @@ fn viewHash(st: *Store, alloc: std.mem.Allocator) !Oid {
     var v = try opdag.currentView(st, alloc);
     defer v.deinit(alloc);
     return v.hash(alloc);
+}
+
+test "directory sync sends a sparse native history over the wire" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    var tmp_a = testing.tmpDir(.{});
+    defer tmp_a.cleanup();
+    var tmp_b = testing.tmpDir(.{});
+    defer tmp_b.cleanup();
+    var source = try Store.init(io, alloc, tmp_a.dir);
+    defer source.deinit();
+    var target = try Store.init(io, alloc, tmp_b.dir);
+    defer target.deinit();
+
+    const selected_blob = try source.writeFileContent("kept");
+    const ignored_blob = try source.writeFileContent("outside scope");
+    const selected_tree = try source.writeDirectory(&.{.{ .name = "item", .mode = .regular, .id = selected_blob }});
+    const ignored_tree = try source.writeDirectory(&.{.{ .name = "item", .mode = .regular, .id = ignored_blob }});
+    const root = try source.writeDirectory(&.{
+        .{ .name = "other", .mode = null, .id = ignored_tree },
+        .{ .name = "selected", .mode = null, .id = selected_tree },
+    });
+    const tip = try source.writeChange(.{
+        .tree = root,
+        .parents = &.{},
+        .change_id = @splat(1),
+        .timestamp = 1,
+        .tz_offset_min = 0,
+        .author = "A <a@example.test>",
+        .message = "directory history",
+    });
+    try source.updateRef("main", tip);
+
+    var host = Side{ .st = &source, .opts = .{ .scope = "selected/", .peer = "a", .now_ms = 10 } };
+    var join = Side{ .st = &target, .opts = .{ .scope = "selected/", .peer = "b", .now_ms = 20 } };
+    defer host.report.deinit(alloc);
+    defer join.report.deinit(alloc);
+    try runSync(alloc, 47969, "49-anchor-apple", &host, &join);
+    try testing.expect((try target.readRef("main")).eql(tip));
+    try testing.expect(target.has(root));
+    try testing.expect(target.has(selected_tree));
+    try testing.expect(target.has(ignored_tree));
+    try testing.expect(!target.has(ignored_blob));
+    const kept = try target.readFileContent(selected_blob);
+    defer alloc.free(kept);
+    try testing.expectEqualStrings("kept", kept);
 }
 
 test "two divergent stores converge on one op-log view" {

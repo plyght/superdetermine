@@ -1,6 +1,7 @@
 const std = @import("std");
 const oid = @import("oid.zig");
 const Store = @import("store.zig").Store;
+const branches = @import("branches.zig");
 const Oid = oid.Oid;
 
 pub const heads_dir = "op-heads";
@@ -296,21 +297,20 @@ pub fn snapshot(store: *Store, alloc: std.mem.Allocator) !View {
         refs.deinit(alloc);
     }
 
-    if (store.root.openDir(store.io, "refs/heads", .{ .iterate = true })) |*d_const| {
-        var d = d_const.*;
-        defer d.close(store.io);
-        var it = d.iterate();
-        while (try it.next(store.io)) |entry| {
-            if (entry.kind != .file) continue;
-            const tip = store.readRef(entry.name) catch continue;
-            const tips = try alloc.alloc(Oid, 1);
-            errdefer alloc.free(tips);
-            tips[0] = tip;
-            const name = try alloc.dupe(u8, entry.name);
-            errdefer alloc.free(name);
-            try refs.append(alloc, .{ .name = name, .tips = tips });
-        }
-    } else |_| {}
+    const names = try branches.list(store, alloc);
+    defer {
+        for (names) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    for (names) |branch| {
+        const tip = store.readRef(branch) catch continue;
+        const tips = try alloc.alloc(Oid, 1);
+        errdefer alloc.free(tips);
+        tips[0] = tip;
+        const name = try alloc.dupe(u8, branch);
+        errdefer alloc.free(name);
+        try refs.append(alloc, .{ .name = name, .tips = tips });
+    }
 
     var head_branch: []u8 = undefined;
     if (store.headBranch()) |h| {
@@ -328,36 +328,47 @@ pub fn snapshot(store: *Store, alloc: std.mem.Allocator) !View {
 pub fn applyView(store: *Store, view: View) !void {
     for (view.refs) |r| {
         if (r.tips.len == 0) continue;
+        try branches.validateRefName(r.name);
+        var parent = std.fs.path.dirnamePosix(r.name);
+        while (parent) |name| : (parent = std.fs.path.dirnamePosix(name)) {
+            if (view.find(name)) |other| {
+                if (other.tips.len != 0) return Store.Error.InvalidRef;
+            }
+        }
+    }
+
+    const names = try branches.list(store, store.alloc);
+    defer {
+        for (names) |name| store.alloc.free(name);
+        store.alloc.free(names);
+    }
+
+    var stale = try std.ArrayList([]const u8).initCapacity(store.alloc, names.len);
+    defer stale.deinit(store.alloc);
+    for (names) |name| {
+        if (view.find(name) != null) continue;
+        for (view.refs) |r| {
+            if (r.tips.len == 0) continue;
+            if (isRefPrefix(name, r.name) or isRefPrefix(r.name, name)) {
+                try branches.removeRef(store, name);
+                break;
+            }
+        } else stale.appendAssumeCapacity(name);
+    }
+
+    for (view.refs) |r| {
+        if (r.tips.len == 0) continue;
+        try branches.prepareRefPath(store, r.name);
         try store.updateRef(r.name, r.tips[0]);
     }
 
-    var stale: std.ArrayList([]u8) = .empty;
-    defer {
-        for (stale.items) |s| store.alloc.free(s);
-        stale.deinit(store.alloc);
-    }
-
-    if (store.root.openDir(store.io, "refs/heads", .{ .iterate = true })) |*d_const| {
-        var d = d_const.*;
-        defer d.close(store.io);
-        var it = d.iterate();
-        while (try it.next(store.io)) |entry| {
-            if (entry.kind != .file) continue;
-            if (view.find(entry.name) != null) continue;
-            try stale.append(store.alloc, try store.alloc.dupe(u8, entry.name));
-        }
-    } else |_| {}
-
-    for (stale.items) |name| {
-        var buf: [256]u8 = undefined;
-        const p = try std.fmt.bufPrint(&buf, "refs/heads/{s}", .{name});
-        store.root.deleteFile(store.io, p) catch |e| switch (e) {
-            error.FileNotFound => {},
-            else => return e,
-        };
-    }
+    for (stale.items) |name| try branches.removeRef(store, name);
 
     if (view.head_branch.len > 0) try store.setHeadBranch(view.head_branch);
+}
+
+fn isRefPrefix(prefix: []const u8, name: []const u8) bool {
+    return name.len > prefix.len and name[prefix.len] == '/' and std.mem.startsWith(u8, name, prefix);
 }
 
 // --- the total merge ---
