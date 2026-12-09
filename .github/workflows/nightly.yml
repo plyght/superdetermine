@@ -118,7 +118,8 @@ jobs:
           smoke_dir="$(mktemp -d)"
           trap 'rm -rf "$smoke_dir"' EXIT
           zig-out/bin/sdt clone https://github.com/octocat/Hello-World.git "$smoke_dir/hello"
-          test -d "$smoke_dir/hello/.git"
+          test -d "$smoke_dir/hello/.sdt"
+          test ! -e "$smoke_dir/hello/.git"
           test -f "$smoke_dir/hello/README"
 
       - name: Package binary
