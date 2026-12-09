@@ -21,6 +21,21 @@ pub fn build(b: *std.Build) void {
     else
         .fast;
     const apricot_source = b.option(std.Build.LazyPath, "apricot-source", "Path to a local Apricot checkout");
+
+    // Release packaging passes -Dstatic=true for Linux/musl. Keep this an
+    // explicit build property instead of relying on Zig's target-dependent
+    // default executable linkage.
+    const static_executable = b.option(
+        bool,
+        "static",
+        "Statically link the executable (used by Linux/musl release builds)",
+    ) orelse false;
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Only run tests whose name contains this substring",
+    ) orelse &[0][]const u8{};
+
     const apricot_mod = apricotModule(b, target, optimize, apricot_source) orelse return;
     const libdeflate = buildLibdeflate(b, target);
 
@@ -39,14 +54,6 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "version", zon.version);
     exe_mod.addOptions("build_options", build_options);
 
-    // Release packaging passes -Dstatic=true for Linux/musl. Keep this an
-    // explicit build property instead of relying on Zig's target-dependent
-    // default executable linkage.
-    const static_executable = b.option(
-        bool,
-        "static",
-        "Statically link the executable (used by Linux/musl release builds)",
-    ) orelse false;
     const exe = b.addExecutable(.{
         .name = "sdt",
         .root_module = exe_mod,
@@ -72,11 +79,6 @@ pub fn build(b: *std.Build) void {
     const apricot_test_mod = apricotModule(b, target, .debug, apricot_source) orelse return;
     test_mod.addImport("apricot", apricot_test_mod);
     test_mod.addOptions("build_options", build_options);
-    const test_filters = b.option(
-        []const []const u8,
-        "test-filter",
-        "Only run tests whose name contains this substring",
-    ) orelse &[0][]const u8{};
     const tests = b.addTest(.{ .root_module = test_mod, .filters = test_filters });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");
