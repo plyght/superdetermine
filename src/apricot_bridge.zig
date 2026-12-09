@@ -1,6 +1,7 @@
 const std = @import("std");
 const repeat = @import("repeat.zig").repeat;
 const apricot = @import("apricot");
+const apricot_git = @import("apricot_git.zig");
 const config = @import("config.zig");
 const proc = @import("proc.zig");
 const net = @import("net.zig");
@@ -14,11 +15,17 @@ pub const Published = apricot.git_forge.Published;
 pub const Fetched = apricot.git_forge.Fetched;
 pub const CloneCarrier = struct {
     branch: []u8,
-    fetched: Fetched,
+    source: union(enum) {
+        legacy: Fetched,
+        native: apricot_git.Snapshot,
+    },
 
     pub fn deinit(self: CloneCarrier, allocator: std.mem.Allocator) void {
         allocator.free(self.branch);
-        self.fetched.deinit(allocator);
+        switch (self.source) {
+            .legacy => |fetched| fetched.deinit(allocator),
+            .native => |native| native.deinit(allocator),
+        }
     }
 };
 pub const Collaboration = apricot.collaboration;
@@ -58,6 +65,8 @@ pub fn lastStatus() u16 {
 pub fn lastDetail() []const u8 {
     return last_failure.detail();
 }
+
+pub const lastGitError = apricot_git.lastError;
 
 /// Credentials never travel over cleartext.
 ///
@@ -135,6 +144,10 @@ pub fn publish(
     commit_signature: apricot.git_forge.Signature,
     timestamp: i64,
 ) !Published {
+    var session = Session.init(allocator, io, remote, .configured);
+    defer session.deinit();
+    var git_remote = try openCachedRemote(allocator, io, source.root, remote, session.client.credentials);
+    defer git_remote.deinit();
     const worktree = try lockWorktree(source);
     var locked = true;
     defer if (locked) worktree.close(io);
@@ -143,8 +156,10 @@ pub fn publish(
     const change = try source.readChange(try source.readRef(local_branch));
     defer object.freeChange(source.alloc, change);
     migrateCarrierCache(source.root, io) catch {};
-    var captured = try apricot.sdt_codec.capture(allocator, io, repository_path, remote);
-    defer captured.deinit(allocator);
+    const archive_bytes = try apricot.sdt_adapter.captureRepository(allocator, io, repository_path);
+    defer allocator.free(archive_bytes);
+    const archive = try apricot.sdt_adapter.decodeBorrowedArchive(allocator, archive_bytes);
+    defer archive.deinit(allocator);
     const tree = try source.readTree(change.tree);
     defer object.freeTree(source.alloc, tree);
     var saved_contents: std.ArrayList([]u8) = .empty;
@@ -152,27 +167,32 @@ pub fn publish(
         for (saved_contents.items) |contents| source.alloc.free(contents);
         saved_contents.deinit(allocator);
     }
-    const saved = try savedProjection(allocator, source, tree.entries, captured.projection, &saved_contents);
+    const paths = try projectionFromArchive(allocator, archive);
+    defer allocator.free(paths);
+    const saved = try savedProjection(allocator, source, tree.entries, paths, &saved_contents);
     defer allocator.free(saved);
     const projection = try projectionWithoutSealed(allocator, io, repository_path, saved);
     defer allocator.free(projection);
     worktree.close(io);
     locked = false;
-    var session = Session.init(allocator, io, remote, .configured);
-    defer session.deinit();
-    const published = try apricot.git_forge.publish(
-        allocator,
-        session.smart(allocator, remote),
-        branch,
-        captured.encoded.bytes,
-        captured.encoded.root,
-        projection,
-        change.message,
-        commit_signature,
-        timestamp,
-    );
-    holdCarrier(source.root, io, &fetchedKey(remote, branch), captured.encoded.bytes) catch {};
-    return published;
+    return git_remote.publish(branch, archive_bytes, projection, change.message, commit_signature, timestamp);
+}
+
+fn projectionFromArchive(allocator: std.mem.Allocator, archive: apricot.sdt_adapter.Archive) ![]apricot.git_forge.ProjectionEntry {
+    var projection: std.ArrayList(apricot.git_forge.ProjectionEntry) = .empty;
+    errdefer projection.deinit(allocator);
+    for (archive.entries) |entry| {
+        if (entry.kind == .directory or std.mem.eql(u8, entry.path, store.dir_name) or
+            std.mem.startsWith(u8, entry.path, store.dir_name ++ "/") or std.mem.eql(u8, entry.path, ".git") or
+            std.mem.startsWith(u8, entry.path, ".git/")) continue;
+        try projection.append(allocator, .{
+            .path = entry.path,
+            .kind = if (entry.kind == .symlink) .symlink else .file,
+            .executable = entry.mode & 0o111 != 0,
+            .data = entry.data,
+        });
+    }
+    return projection.toOwnedSlice(allocator);
 }
 
 fn savedProjection(
@@ -348,13 +368,28 @@ fn cloneProjectionRoot(allocator: std.mem.Allocator, upstream: apricot.git_trans
     return error.UnverifiedCarrier;
 }
 
-fn fetchDefaultWithTransport(allocator: std.mem.Allocator, upstream: apricot.git_transport.SmartHttp, verify_projection: bool) !CloneCarrier {
+fn fetchDefaultWithTransport(allocator: std.mem.Allocator, upstream: apricot.git_transport.SmartHttp, verify_projection: bool, session: ?*Session) !CloneCarrier {
     var discovery = CloneDiscovery{ .allocator = allocator, .upstream = upstream.http };
     defer discovery.clear();
     var smart = upstream;
     smart.http = .{ .context = &discovery, .request_fn = CloneDiscovery.request };
     const branch = try apricot.git_forge.defaultBranch(allocator, smart);
     errdefer allocator.free(branch);
+    if (session) |active| {
+        const advertisement = try smart.discover(.upload_pack);
+        defer advertisement.deinit();
+        const ref = try apricot.git_forge.branchCarrierRef(allocator, branch);
+        defer allocator.free(ref);
+        if (advertisement.findRef(ref) != null) {
+            const snapshot = fetchInScratch(allocator, active, smart.base_url, branch, verify_projection) catch |err| switch (err) {
+                error.GitExecutableNotFound => null,
+                else => return err,
+            };
+            if (snapshot) |native| {
+                return .{ .branch = branch, .source = .{ .native = native } };
+            }
+        }
+    }
     const expected = if (verify_projection) cloneProjectionRoot(allocator, smart, branch) catch |err| switch (err) {
         error.ProtocolError, error.BadPack, error.BadPktLine, error.LimitExceeded => return error.UnverifiedCarrier,
         else => return err,
@@ -362,7 +397,7 @@ fn fetchDefaultWithTransport(allocator: std.mem.Allocator, upstream: apricot.git
     const fetched = try apricot.git_forge.fetch(allocator, smart, branch);
     errdefer fetched.deinit(allocator);
     if (expected) |root| if (!root.eql(fetched.carrier_root)) return error.StaleCarrier;
-    return .{ .branch = branch, .fetched = fetched };
+    return .{ .branch = branch, .source = .{ .legacy = fetched } };
 }
 
 fn fetchRemoteDefault(allocator: std.mem.Allocator, io: std.Io, remote: []const u8, verify_projection: bool) !CloneCarrier {
@@ -373,14 +408,14 @@ fn fetchRemoteDefault(allocator: std.mem.Allocator, io: std.Io, remote: []const 
     // challenge or the concealed 404 that GitHub uses for private repositories.
     var anonymous = Session.init(allocator, io, remote, .anonymous);
     defer anonymous.deinit();
-    return fetchDefaultWithTransport(allocator, anonymous.smart(allocator, remote), verify_projection) catch |err| {
+    return fetchDefaultWithTransport(allocator, anonymous.smart(allocator, remote), verify_projection, &anonymous) catch |err| {
         // GitHub conceals private repositories as 404, so a configured retry is
         // also required for RepositoryNotFound. A real missing repository costs
         // one credential lookup because those cases are indistinguishable.
         if (err != error.AuthenticationRequired and err != error.RepositoryNotFound) return err;
         var authenticated = Session.init(allocator, io, remote, .configured);
         defer authenticated.deinit();
-        return fetchDefaultWithTransport(allocator, authenticated.smart(allocator, remote), verify_projection);
+        return fetchDefaultWithTransport(allocator, authenticated.smart(allocator, remote), verify_projection, &authenticated);
     };
 }
 
@@ -395,9 +430,14 @@ pub fn restore(
     carrier: CloneCarrier,
     remote: []const u8,
 ) !void {
-    var decoded = try decodeSdtCarrier(allocator, carrier.fetched);
-    defer decoded.deinit(allocator);
-    try apricot.sdt_adapter.restoreRepository(allocator, io, destination, decoded.manifest.objects[0].bytes);
+    switch (carrier.source) {
+        .legacy => |fetched| {
+            var decoded = try decodeSdtCarrier(allocator, fetched);
+            defer decoded.deinit(allocator);
+            try apricot.sdt_adapter.restoreRepository(allocator, io, destination, decoded.manifest.objects[0].bytes);
+        },
+        .native => |native| try apricot.sdt_adapter.restoreRepository(allocator, io, destination, native.archive_bytes),
+    }
     var directory = try std.Io.Dir.openDirAbsolute(io, destination, .{});
     defer directory.close(io);
     var repo = try Store.open(io, allocator, directory);
@@ -490,6 +530,38 @@ fn carrierFileName(buf: *[carrier_prefix.len + 64]u8, key: *const [64]u8) []cons
 fn openCarrierCache(root: std.Io.Dir, io: std.Io) !std.Io.Dir {
     try root.createDirPath(io, cache_dir);
     return root.openDir(io, cache_dir, .{});
+}
+
+fn openCachedRemote(allocator: std.mem.Allocator, io: std.Io, root: std.Io.Dir, remote: []const u8, credentials: ?apricot.http_client.Credentials) !apricot_git.Remote {
+    const cache = try openCarrierCache(root, io);
+    defer cache.close(io);
+    const base = try cache.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(base);
+    const key = fetchedKey(remote, "");
+    const path = try std.fs.path.join(allocator, &.{ base, &key });
+    defer allocator.free(path);
+    return apricot_git.Remote.open(allocator, io, path, remote, credentials);
+}
+
+fn fetchInScratch(allocator: std.mem.Allocator, session: *Session, remote: []const u8, branch: []const u8, verify_projection: bool) !?apricot_git.Snapshot {
+    const io = session.client.io;
+    const base = if (std.c.getenv("TMPDIR")) |env| std.mem.span(env) else "/tmp";
+    const parent = try std.Io.Dir.openDirAbsolute(io, base, .{});
+    defer parent.close(io);
+    var nonce: [16]u8 = undefined;
+    try io.randomSecure(&nonce);
+    const name = std.fmt.bytesToHex(nonce, .lower);
+    try parent.createDir(io, &name, .fromMode(0o700));
+    defer parent.deleteTree(io, &name) catch {};
+    const path = try std.fs.path.join(allocator, &.{ base, &name, "repo" });
+    defer allocator.free(path);
+    var git_remote = try apricot_git.Remote.open(allocator, io, path, remote, session.client.credentials);
+    defer git_remote.deinit();
+    const outcome = try git_remote.fetch(branch, verify_projection, null) orelse return null;
+    return switch (outcome) {
+        .unchanged => unreachable,
+        .fetched => |snapshot| snapshot,
+    };
 }
 
 pub fn lockWorktree(source: *Store) !std.Io.File {
@@ -590,9 +662,34 @@ pub fn fetchInto(
 
     const key = fetchedKey(remote, branch);
     const known = remembered(destination, allocator, &key);
+    const known_commit: ?GitOid = if (known) |k| (if (destination.has(k.tip)) k.carrier else null) else null;
+    const carrier_ref = try apricot.git_forge.branchCarrierRef(allocator, branch);
+    defer allocator.free(carrier_ref);
+    const advertisement = try smart.discover(.upload_pack);
+    defer advertisement.deinit();
+    if (advertisement.findRef(carrier_ref) != null) {
+        var git_remote = try openCachedRemote(allocator, io, destination.root, remote, session.client.credentials);
+        defer git_remote.deinit();
+        const snapshot_result = git_remote.fetch(branch, false, known_commit) catch |err| switch (err) {
+            error.GitExecutableNotFound => null,
+            else => return err,
+        };
+        if (snapshot_result) |result| switch (result) {
+            .unchanged => return known.?.tip,
+            .fetched => |snapshot| {
+                defer snapshot.deinit(allocator);
+                const archive = try apricot.sdt_adapter.decodeBorrowedArchive(allocator, snapshot.archive_bytes);
+                defer archive.deinit(allocator);
+                const lock = try lockWorktree(destination);
+                defer lock.close(io);
+                const tip = try importArchiveSnapshot(allocator, archive, branch, destination);
+                remember(destination, &key, snapshot.carrier_commit, tip) catch {};
+                return tip;
+            },
+        };
+    }
     const held = heldCarrier(destination.root, io, allocator, &key);
     defer if (held) |h| allocator.free(h);
-    const known_commit: ?GitOid = if (known) |k| (if (destination.has(k.tip)) k.carrier else null) else null;
 
     const outcome = try apricot.git_forge.fetchWith(allocator, smart, branch, .{
         .known_carrier_commit = known_commit,
@@ -629,7 +726,14 @@ pub fn fetchObjects(
 ) !Filled {
     const native = try fetchRemoteDefault(allocator, io, remote, false);
     defer native.deinit(allocator);
-    return selectObjects(allocator, native.fetched, into, ids, held);
+    return switch (native.source) {
+        .legacy => |fetched| selectObjects(allocator, fetched, into, ids, held),
+        .native => |snapshot| blk: {
+            const archive = try apricot.sdt_adapter.decodeBorrowedArchive(allocator, snapshot.archive_bytes);
+            defer archive.deinit(allocator);
+            break :blk selectArchiveObjects(allocator, archive, into, ids, held);
+        },
+    };
 }
 
 fn archivePathOrder(path: []const u8, entry: apricot.sdt_adapter.Entry) std.math.Order {
@@ -701,6 +805,10 @@ const ArchiveSource = struct {
 fn importCarrierSnapshot(allocator: std.mem.Allocator, fetched: Fetched, branch: []const u8, destination: *Store) !Oid {
     const archive = try decodeSdtArchive(allocator, fetched);
     defer archive.deinit(allocator);
+    return importArchiveSnapshot(allocator, archive, branch, destination);
+}
+
+fn importArchiveSnapshot(allocator: std.mem.Allocator, archive: apricot.sdt_adapter.Archive, branch: []const u8, destination: *Store) !Oid {
     const packs = try archivePacks(allocator, archive);
     defer allocator.free(packs);
     const source = ArchiveSource{ .alloc = destination.alloc, .archive = archive, .packs = packs, .destination = destination };
@@ -733,7 +841,10 @@ fn decodeSdtArchive(allocator: std.mem.Allocator, fetched: Fetched) !apricot.sdt
 fn selectObjects(allocator: std.mem.Allocator, fetched: Fetched, into: ?*Store, ids: []const Oid, held: ?[]bool) !Filled {
     const archive = try decodeSdtArchive(allocator, fetched);
     defer archive.deinit(allocator);
+    return selectArchiveObjects(allocator, archive, into, ids, held);
+}
 
+fn selectArchiveObjects(allocator: std.mem.Allocator, archive: apricot.sdt_adapter.Archive, into: ?*Store, ids: []const Oid, held: ?[]bool) !Filled {
     const packs = try archivePacks(allocator, archive);
     defer allocator.free(packs);
     var out: Filled = .{};
@@ -887,7 +998,7 @@ test "clone resolves the default branch and carrier from one advertisement" {
         .http = .{ .context = &forge, .request_fn = Forge.request },
         .base_url = "http://forge.test/example.git",
     };
-    try std.testing.expectError(error.MissingCarrierRef, fetchDefaultWithTransport(alloc, smart, true));
+    try std.testing.expectError(error.MissingCarrierRef, fetchDefaultWithTransport(alloc, smart, true, null));
     try std.testing.expectEqual(@as(usize, 1), forge.discoveries);
     try std.testing.expectEqual(@as(usize, 0), forge.downloads);
 
@@ -895,7 +1006,7 @@ test "clone resolves the default branch and carrier from one advertisement" {
     try transport.appendPkt(&body, alloc, "0123456789abcdef0123456789abcdef01234567 refs/apricot/carriers/feature/default\n", .{});
     try transport.appendFlush(&body, alloc);
     forge.body = body.items;
-    try std.testing.expectError(error.ServerError, fetchDefaultWithTransport(alloc, smart, false));
+    try std.testing.expectError(error.ServerError, fetchDefaultWithTransport(alloc, smart, false, null));
     try std.testing.expectEqual(@as(usize, 2), forge.discoveries);
     try std.testing.expectEqual(@as(usize, 1), forge.downloads);
 }
@@ -948,7 +1059,7 @@ test "clone rejects a native carrier when the Git head has advanced" {
         .http = .{ .context = &forge, .request_fn = Forge.request },
         .base_url = "http://forge.test/example.git",
     };
-    try std.testing.expectError(error.StaleCarrier, fetchDefaultWithTransport(alloc, smart, true));
+    try std.testing.expectError(error.StaleCarrier, fetchDefaultWithTransport(alloc, smart, true, null));
     try std.testing.expectEqual(@as(usize, 1), forge.downloads);
 }
 
@@ -977,12 +1088,12 @@ test "native clone restores the saved symlink and uses the advertised branch" {
     const remote = "https://forge.test/example.git";
     try restore(alloc, io, destination_path, .{
         .branch = branch,
-        .fetched = .{
+        .source = .{ .legacy = .{
             .commit = .zero,
             .carrier_commit = .zero,
             .carrier_root = captured.encoded.root,
             .carrier_bytes = captured.encoded.bytes,
-        },
+        } },
     }, remote);
     var link: [64]u8 = undefined;
     const len = try destination.dir.readLink(io, "rules/nested/current", &link);
@@ -1099,12 +1210,12 @@ test "a sealed entry rides the carrier and never the projection" {
     var clone_branch = "main".*;
     try restore(alloc, io, clone_path, .{
         .branch = &clone_branch,
-        .fetched = .{
+        .source = .{ .legacy = .{
             .commit = .{ .bytes = @splat(0) },
             .carrier_commit = .{ .bytes = @splat(0) },
             .carrier_root = captured.encoded.root,
             .carrier_bytes = captured.encoded.bytes,
-        },
+        } },
     }, "https://example.invalid/repo.git");
 
     var clone = try tmp.dir.openDir(io, "clone", .{ .iterate = true });

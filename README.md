@@ -126,6 +126,8 @@ With `git-sync` on, the colocated `.git` is a live projection of sdt, and it wor
 
 When `sdt clone` imports a Git repository, it converts the complete history into native SDT objects and checks out the default branch. The finished clone can read its full history without a `.git` directory.
 
+HTTPS pushes publish both a regular Git branch and a native SDT snapshot. The first push uploads the snapshot's history. Later pushes reuse the Git blobs already on the remote, and a native clone can still recover the complete SDT state. Publishing requires `git` on `PATH` and a remote that supports atomic pushes. Reading the new native snapshot requires SDT 0.11.3 or later and `git` on `PATH`.
+
 sdt stays the authority. `sdt switch` moves git's HEAD with it. `sdt undo` on an absorbed commit takes it back out of `git log` (it stays in git's reflog). A git branch that diverged from sdt is left alone and reported by `sdt doctor` until you pick a side with `sdt import .` or `sdt sync . --force`.
 
 ## How this differs from DeltaDB

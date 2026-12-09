@@ -341,16 +341,32 @@ fn transferProgressCb(stats: [*c]const c.git_indexer_progress, payload: ?*anyopa
 /// compression; both can run for minutes on a first push of a large history.
 fn packProgressCb(stage: c_int, current: u32, total: u32, payload: ?*anyopaque) callconv(.c) c_int {
     _ = stage;
-    const p: *Progress = @ptrCast(@alignCast(payload orelse return 0));
+    const state: *PushState = @ptrCast(@alignCast(payload.?));
+    const p = state.progress orelse return 0;
     p.update(.packing, current, if (total > 0) total else null);
     return 0;
 }
 
 fn pushTransferProgressCb(current: c_uint, total: c_uint, bytes: usize, payload: ?*anyopaque) callconv(.c) c_int {
-    const p: *Progress = @ptrCast(@alignCast(payload orelse return 0));
+    const state: *PushState = @ptrCast(@alignCast(payload.?));
+    const p = state.progress orelse return 0;
     p.bytes = bytes;
     p.update(.sending, current, if (total > 0) total else null);
     return 0;
+}
+
+const PushState = struct {
+    progress: ?*Progress = null,
+    rejected: bool = false,
+};
+
+fn pushUpdateReferenceCb(_: [*c]const u8, status: [*c]const u8, payload: ?*anyopaque) callconv(.c) c_int {
+    if (status == null) return 0;
+    const state: *PushState = @ptrCast(@alignCast(payload.?));
+    state.rejected = true;
+    const reason = std.mem.span(status);
+    recordError(if (reason.len == 0) "the remote rejected the branch update" else reason);
+    return c.GIT_EUSER;
 }
 
 fn checkoutProgressCb(
@@ -2582,6 +2598,35 @@ fn pushViaGitCli(alloc: std.mem.Allocator, repo_path: []const u8, remote_url: []
     if (!out.ok()) return Error.GitError;
 }
 
+fn pushWithFallback(
+    alloc: std.mem.Allocator,
+    repo_path: []const u8,
+    remote_url: []const u8,
+    refspec: [:0]u8,
+    remote: ?*c.git_remote,
+    opts: *c.git_push_options,
+) !void {
+    var refspec_array = [_][*c]u8{refspec.ptr};
+    var refspecs = c.git_strarray{ .strings = &refspec_array, .count = refspec_array.len };
+    var state: PushState = .{ .progress = live_progress };
+    opts.callbacks.payload = &state;
+    opts.callbacks.push_update_reference = pushUpdateReferenceCb;
+    if (state.progress != null) {
+        opts.callbacks.pack_progress = packProgressCb;
+        opts.callbacks.push_transfer_progress = pushTransferProgressCb;
+    }
+
+    const rc = c.git_remote_push(remote, &refspecs, opts);
+    if (state.rejected) {
+        if (state.progress) |p| p.finish();
+        return Error.GitError;
+    }
+    check(rc) catch |err| {
+        if (state.progress) |p| p.finish();
+        pushViaGitCli(alloc, repo_path, remote_url, refspec) catch return err;
+    };
+}
+
 /// Push superdetermine HEAD to an actual git remote (https/ssh/file://) via libgit2's
 /// smart protocol. Exports HEAD into the managed `.sdt/gitmirror` repo, then
 /// pushes `refspec` (default `refs/heads/<branch>:refs/heads/<branch>`) to
@@ -2634,8 +2679,6 @@ pub fn pushRemote(store: *Store, remote_url: []const u8, branch_opt: ?[]const u8
 
     const rs = try std.fmt.allocPrintSentinel(alloc, "refs/heads/{s}:refs/heads/{s}", .{ branch, branch }, 0);
     defer alloc.free(rs);
-    var rs_arr = [_][*c]u8{rs.ptr};
-    var strarr = c.git_strarray{ .strings = &rs_arr, .count = 1 };
 
     var opts: c.git_push_options = undefined;
     try check(c.git_push_options_init(&opts, c.GIT_PUSH_OPTIONS_VERSION));
@@ -2643,16 +2686,7 @@ pub fn pushRemote(store: *Store, remote_url: []const u8, branch_opt: ?[]const u8
     // Auto-detect the thread count instead of compressing on one core, so the
     // remote is not left waiting through a single-threaded delta search.
     opts.pb_parallelism = 0;
-    if (live_progress) |p| {
-        opts.callbacks.pack_progress = packProgressCb;
-        opts.callbacks.push_transfer_progress = pushTransferProgressCb;
-        opts.callbacks.payload = @ptrCast(p);
-    }
-
-    check(c.git_remote_push(remote, &strarr, &opts)) catch |e| {
-        if (live_progress) |p| p.finish();
-        pushViaGitCli(alloc, mirror_abs, remote_url, rs) catch return e;
-    };
+    try pushWithFallback(alloc, mirror_abs, remote_url, rs, remote, &opts);
 }
 
 /// Push a COLOCATED git repo's branch directly to a remote. Used when a `.git`
@@ -2683,8 +2717,6 @@ pub fn pushColocated(store: *Store, work_dir_path: []const u8, remote_url: []con
     const prefix = if (force) "+" else "";
     const rs = try std.fmt.allocPrintSentinel(alloc, "{s}refs/heads/{s}:refs/heads/{s}", .{ prefix, branch, branch }, 0);
     defer alloc.free(rs);
-    var rs_arr = [_][*c]u8{rs.ptr};
-    var strarr = c.git_strarray{ .strings = &rs_arr, .count = 1 };
 
     var opts: c.git_push_options = undefined;
     try check(c.git_push_options_init(&opts, c.GIT_PUSH_OPTIONS_VERSION));
@@ -2692,15 +2724,16 @@ pub fn pushColocated(store: *Store, work_dir_path: []const u8, remote_url: []con
     // Auto-detect the thread count instead of compressing on one core, so the
     // remote is not left waiting through a single-threaded delta search.
     opts.pb_parallelism = 0;
-    if (live_progress) |p| {
-        opts.callbacks.pack_progress = packProgressCb;
-        opts.callbacks.push_transfer_progress = pushTransferProgressCb;
-        opts.callbacks.payload = @ptrCast(p);
-    }
-    check(c.git_remote_push(remote, &strarr, &opts)) catch |e| {
-        if (live_progress) |p| p.finish();
-        pushViaGitCli(alloc, work_dir_path, remote_url, rs) catch return e;
-    };
+    try pushWithFallback(alloc, work_dir_path, remote_url, rs, remote, &opts);
+}
+
+test "push status callback preserves the remote rejection" {
+    var state: PushState = .{};
+    try std.testing.expectEqual(@as(c_int, 0), pushUpdateReferenceCb("refs/heads/main", null, &state));
+    try std.testing.expect(!state.rejected);
+    try std.testing.expectEqual(@as(c_int, c.GIT_EUSER), pushUpdateReferenceCb("refs/heads/main", "hook declined", &state));
+    try std.testing.expect(state.rejected);
+    try std.testing.expectEqualStrings("hook declined", lastError());
 }
 
 /// Pull from an actual git remote (https/ssh/file://) into superdetermine. Fetches

@@ -7419,6 +7419,11 @@ fn reportApricotFailure(w: *std.Io.Writer, operation: []const u8, remote: []cons
         error.RepositoryNotFound => try w.print("{s} {s} found no repository there. check the URL, and that you can see it\n", .{ operation, remote }),
         error.RateLimited => try w.print("{s} {s} was rate limited. wait a minute and try again\n", .{ operation, remote }),
         error.ServerError, error.RequestTimeout => try w.print("{s} {s} failed on the far end, after retrying. the forge is having a bad minute, not your repo\n", .{ operation, remote }),
+        error.GitExecutableNotFound => try w.print("{s} {s} requires git on PATH\n", .{ operation, remote }),
+        error.CredentialsInRemoteUrl => try w.print("{s} failed: remove credentials and query parameters from the remote URL and use Git credentials\n", .{operation}),
+        error.AtomicPushUnsupported => try w.print("{s} {s} failed: the remote does not support atomic pushes\n", .{ operation, remote }),
+        error.RemoteChanged => try w.print("{s} {s} failed: the remote refs changed during the operation. retry to use their current tips\n", .{ operation, remote }),
+        error.GitCommandFailed => try w.print("{s} {s} failed: {s}\n", .{ operation, remote, apricot_bridge.lastGitError() }),
         else => try w.print("{s} {s} failed: {s}\n", .{ operation, remote, @errorName(err) }),
     }
     // Whatever the server actually said. Without this the status line and the
