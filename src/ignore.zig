@@ -113,10 +113,15 @@ pub const IgnoreList = struct {
 
     /// `rel_path` is repo-root-relative and forward-slash separated.
     pub fn isIgnored(self: IgnoreList, rel_path: []const u8, is_dir: bool) bool {
+        return self.decision(rel_path, is_dir) orelse false;
+    }
+
+    /// Null means no rule matched, allowing another ignore source to decide.
+    pub fn decision(self: IgnoreList, rel_path: []const u8, is_dir: bool) ?bool {
         const base = basename(rel_path);
         if (std.mem.eql(u8, base, ".sdt") or std.mem.eql(u8, base, ".git")) return true;
 
-        var ignored = false;
+        var ignored: ?bool = null;
         for (self.rules) |r| {
             if (r.dir_only and !is_dir) continue;
             const hit = if (r.anchored or std.mem.indexOfScalar(u8, r.pattern, '/') != null)

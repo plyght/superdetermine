@@ -120,9 +120,15 @@ superdetermine does not replace git or GitHub, and adopting it is reversible. It
 
 If superdetermine turns out not to be for you, your git history is right there, untouched.
 
+### Captured files
+
+In a workspace with a colocated `.git` directory or gitfile, capture uses `git ls-files --cached --others --exclude-standard -z` to select files. This requires `git` on `PATH` and honors nested `.gitignore` files, `.git/info/exclude`, and global ignores. If Git cannot list files, capture fails rather than including ignored files.
+
+Git ignore rules exclude untracked files. Files already tracked by Git or the current SDT snapshot remain capturable, including children of ignored directories. Explicit `.sdtignore` exclusions still apply to tracked files, and `.sdtignore` negations can override Git exclusions. Without colocated Git metadata, SDT keeps its root `.gitignore` and `.sdtignore` behavior.
+
 ### The git facade
 
-With `git-sync` on, the colocated `.git` is a live projection of sdt, and it works in both directions. Any app that only speaks git (an editor's source-control panel, a desktop client, an agent that runs `git`) reads the projection as an ordinary repository, and what it writes there becomes sdt truth. A `git commit` is absorbed as an sdt change with the same message. A `git switch` or `git checkout -b` moves or creates the sdt branch. A `git stash` is kept as sdt objects. sdt notices on the next command, on the next background tick (the launchd agent watches `.git` as well as the worktree), or in `sdt watch`. Nothing is configured per app, and no git binary is run: sdt reads and writes the repository through libgit2. The policy itself (reading git refs, pairing branches, deciding what to absorb) lives in Apricot's `git_facade` and talks to sdt only through the adapter contract, so any version control system with an Apricot adapter gets the same facade.
+With `git-sync` on, the colocated `.git` is a live projection of sdt, and it works in both directions. Any app that only speaks git (an editor's source-control panel, a desktop client, an agent that runs `git`) reads the projection as an ordinary repository, and what it writes there becomes sdt truth. A `git commit` is absorbed as an sdt change with the same message. A `git switch` or `git checkout -b` moves or creates the sdt branch. A `git stash` is kept as sdt objects. sdt notices on the next command, on the next background tick (the launchd agent watches `.git` as well as the worktree), or in `sdt watch`. Nothing is configured per app. The facade reads and writes the repository through libgit2. The policy itself (reading git refs, pairing branches, deciding what to absorb) lives in Apricot's `git_facade` and talks to sdt only through the adapter contract, so any version control system with an Apricot adapter gets the same facade.
 
 When `sdt clone` imports a Git repository, it converts the complete history into native SDT objects and checks out the default branch. The finished clone can read its full history without a `.git` directory.
 
