@@ -10,6 +10,7 @@ const seal = @import("seal.zig");
 const lazy = @import("lazy.zig");
 const Oid = oid.Oid;
 const git2 = @import("git2");
+const proc = @import("proc.zig");
 
 fn openGitRepository(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, path: []const u8) !?*git2.git_repository {
     const absolute = try dir.realPathFileAlloc(io, path, alloc);
@@ -48,13 +49,15 @@ fn openSubmoduleDir(io: std.Io, work_dir: std.Io.Dir, path: []const u8) !union(e
     return .{ .opened = dir };
 }
 
-const Gitlinks = struct {
+const GitState = struct {
     const Pin = union(enum) { saved: Oid, indexed: [40]u8 };
     paths: std.StringHashMapUnmanaged(Pin) = .empty,
+    eligible: std.StringHashMapUnmanaged(void) = .empty,
+    listing: ?[]u8 = null,
     index: ?*git2.git_index = null,
     git_initialized: bool = false,
 
-    fn load(self: *Gitlinks, store: *Store, work_dir: std.Io.Dir, head_entries: []const object.TreeEntry) !void {
+    fn load(self: *GitState, store: *Store, work_dir: std.Io.Dir, head_entries: []const object.TreeEntry) !void {
         const alloc = store.alloc;
         const io = store.io;
         for (head_entries) |entry| {
@@ -65,9 +68,19 @@ const Gitlinks = struct {
         if (git2.git_libgit2_init() < 0) return error.GitError;
         self.git_initialized = true;
         if (!has_git) return;
-        const repo = (try openGitRepository(io, alloc, work_dir, ".")) orelse return;
+        const repo = (try openGitRepository(io, alloc, work_dir, ".")) orelse return error.GitError;
         defer git2.git_repository_free(repo);
-        if (git2.git_repository_index(&self.index, repo) != 0) return;
+        if (git2.git_repository_index(&self.index, repo) != 0) return error.GitError;
+        const absolute = try work_dir.realPathFileAlloc(io, ".", alloc);
+        defer alloc.free(absolute);
+        const result = try proc.capture(alloc, &.{ "git", "-C", absolute, "ls-files", "--cached", "--others", "--exclude-standard", "--exclude=.sdt/", "-z" }, "");
+        self.listing = result.stdout;
+        if (!result.ok()) return error.GitError;
+        var listed = std.mem.splitScalar(u8, result.stdout, 0);
+        while (listed.next()) |path| {
+            if (path.len != 0) try self.includePath(alloc, path);
+        }
+        for (head_entries) |entry| try self.includePath(alloc, entry.path);
         for (0..git2.git_index_entrycount(self.index)) |i| {
             const entry = git2.git_index_get_byindex(self.index, i);
             if (entry.*.mode != git2.GIT_FILEMODE_COMMIT or git2.git_index_entry_stage(entry) != 0) continue;
@@ -75,8 +88,23 @@ const Gitlinks = struct {
         }
     }
 
-    fn deinit(self: *Gitlinks, alloc: std.mem.Allocator) void {
+    fn includePath(self: *GitState, alloc: std.mem.Allocator, path: []const u8) !void {
+        try self.eligible.put(alloc, path, {});
+        // Keep ancestors traversable for tracked children of ignored directories.
+        var parent = std.fs.path.dirnamePosix(path);
+        while (parent) |dir| : (parent = std.fs.path.dirnamePosix(dir)) {
+            try self.eligible.put(alloc, dir, {});
+        }
+    }
+
+    fn isIgnored(self: *const GitState, rules: ignore.IgnoreList, path: []const u8, is_dir: bool) bool {
+        return rules.decision(path, is_dir) orelse (self.listing != null and !self.eligible.contains(path));
+    }
+
+    fn deinit(self: *GitState, alloc: std.mem.Allocator) void {
         self.paths.deinit(alloc);
+        self.eligible.deinit(alloc);
+        if (self.listing) |listing| alloc.free(listing);
         if (self.index) |index| git2.git_index_free(index);
         if (self.git_initialized) _ = git2.git_libgit2_shutdown();
     }
@@ -128,12 +156,15 @@ fn scan(
     const alloc = store.alloc;
     const contentOid = if (persist) Store.writeFileContent else Store.hashFileContent;
 
-    var ignores = try ignore.IgnoreList.loadMerged(alloc, work_dir, io);
-    defer ignores.deinit();
-
-    var gitlinks: Gitlinks = .{};
+    var gitlinks: GitState = .{};
     defer gitlinks.deinit(alloc);
     try gitlinks.load(store, work_dir, head_entries);
+
+    var ignores = if (gitlinks.listing != null)
+        try ignore.IgnoreList.load(alloc, work_dir, io)
+    else
+        try ignore.IgnoreList.loadMerged(alloc, work_dir, io);
+    defer ignores.deinit();
 
     var entries: std.ArrayList(object.TreeEntry) = .empty;
     errdefer {
@@ -168,18 +199,18 @@ fn scan(
         switch (entry.kind) {
             .directory => {
                 if (gitlinks.paths.contains(entry.path)) continue;
-                if (ignores.isIgnored(entry.path, true)) continue;
+                if (gitlinks.isIgnored(ignores, entry.path, true)) continue;
                 if (isNestedRepo(io, work_dir, entry.path)) continue;
                 try walker.enter(io, entry);
             },
             .file => {
                 if (plan.isSource(entry.path)) continue;
-                if (ignores.isIgnored(entry.path, false)) continue;
+                if (gitlinks.isIgnored(ignores, entry.path, false)) continue;
                 try appendFile(store, work_dir, entry.path, cache, fresh, &entries, persist);
             },
             .sym_link => {
                 if (plan.isSource(entry.path)) continue;
-                if (ignores.isIgnored(entry.path, false)) continue;
+                if (gitlinks.isIgnored(ignores, entry.path, false)) continue;
                 var buf: [4096]u8 = undefined;
                 const n = work_dir.readLink(io, entry.path, &buf) catch continue;
                 const blob = try contentOid(store, buf[0..n]);
@@ -1330,6 +1361,107 @@ test "ignored files are excluded from status and snapshot" {
     for (tree.entries) |e| {
         try testing.expect(!std.mem.eql(u8, e.path, "junk.o"));
         try testing.expect(std.mem.indexOf(u8, e.path, "target") == null);
+    }
+}
+
+test "native capture honors Git exclusions without dropping tracked files or SDT overrides" {
+    const io = testing.io;
+    const alloc = testing.allocator;
+    for ([_]bool{ false, true }) |separate_git_dir| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "work/nested");
+        try tmp.dir.createDirPath(io, "work/build");
+        var work = try tmp.dir.openDir(io, "work", .{ .iterate = true });
+        defer work.close(io);
+        var store = try Store.init(io, alloc, work);
+        defer store.deinit();
+
+        try testing.expect(git2.git_libgit2_init() > 0);
+        defer _ = git2.git_libgit2_shutdown();
+        const absolute = try work.realPathFileAlloc(io, ".", alloc);
+        defer alloc.free(absolute);
+        var repo: ?*git2.git_repository = null;
+        if (separate_git_dir) {
+            try tmp.dir.createDirPath(io, "metadata");
+            const metadata = try tmp.dir.realPathFileAlloc(io, "metadata", alloc);
+            defer alloc.free(metadata);
+            var options = std.mem.zeroes(git2.git_repository_init_options);
+            try testing.expectEqual(0, git2.git_repository_init_options_init(&options, git2.GIT_REPOSITORY_INIT_OPTIONS_VERSION));
+            options.flags = git2.GIT_REPOSITORY_INIT_NO_DOTGIT_DIR;
+            options.workdir_path = absolute.ptr;
+            try testing.expectEqual(0, git2.git_repository_init_ext(&repo, metadata.ptr, &options));
+        } else try testing.expectEqual(0, git2.git_repository_init(&repo, absolute.ptr, 0));
+        defer git2.git_repository_free(repo);
+        var index: ?*git2.git_index = null;
+        try testing.expectEqual(0, git2.git_repository_index(&index, repo));
+        defer git2.git_index_free(index);
+
+        for ([_][]const u8{ "build/tracked", "tracked.log", "explicit.log" }) |path| {
+            try work.writeFile(io, .{ .sub_path = path, .data = "tracked" });
+            const path_z = try alloc.dupeSentinel(u8, path, 0);
+            defer alloc.free(path_z);
+            try testing.expectEqual(0, git2.git_index_add_bypath(index, path_z.ptr));
+        }
+        try testing.expectEqual(0, git2.git_index_write(index));
+        // This path is tracked only by SDT, not by Git's index.
+        try work.writeFile(io, .{ .sub_path = "build/native", .data = "native" });
+        _ = try snapshot(&store, work, "Author", "Before ignore rules", 1);
+
+        // This child is tracked only by Git, not by the previous SDT snapshot.
+        try work.writeFile(io, .{ .sub_path = "build/staged", .data = "staged" });
+        try testing.expectEqual(0, git2.git_index_add_bypath(index, "build/staged"));
+        try testing.expectEqual(0, git2.git_index_write(index));
+
+        try work.writeFile(io, .{ .sub_path = ".gitignore", .data = "*.log\nbuild/\n*.root\n" });
+        try work.writeFile(io, .{ .sub_path = "nested/.gitignore", .data = "/local\n*.tmp\n!keep.tmp\n!keep.root\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = if (separate_git_dir) "metadata/info/exclude" else "work/.git/info/exclude", .data = "info-only\n" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "global-ignore", .data = "*.global\n" });
+        const global_ignore = try tmp.dir.realPathFileAlloc(io, "global-ignore", alloc);
+        defer alloc.free(global_ignore);
+        var config: ?*git2.git_config = null;
+        try testing.expectEqual(0, git2.git_repository_config(&config, repo));
+        defer git2.git_config_free(config);
+        try testing.expectEqual(0, git2.git_config_set_string(config, "core.excludesFile", global_ignore.ptr));
+        try work.writeFile(io, .{ .sub_path = ".sdtignore", .data = "explicit.log\n!rescue.log\n!rescue.global\n" });
+        for ([_][]const u8{
+            "drop.log",     "drop.root",       "drop.global",     "info-only",        "build/untracked",
+            "nested/local", "nested/drop.tmp", "nested/keep.tmp", "nested/keep.root", "local",
+            "rescue.log",   "rescue.global",   "line\nbreak",     "line\nbreak.log",
+        }) |path| try work.writeFile(io, .{ .sub_path = path, .data = path });
+        try work.symLink(io, "local", "ignored.log", .{});
+        try work.symLink(io, "local", "kept-link", .{});
+
+        const expected = [_][]const u8{
+            ".gitignore",  ".sdtignore",  "build/native",      "build/staged",     "build/tracked",   "kept-link",
+            "line\nbreak", "local",       "nested/.gitignore", "nested/keep.root", "nested/keep.tmp", "rescue.global",
+            "rescue.log",  "tracked.log",
+        };
+        const captured = try captureEntries(&store, work);
+        defer freeEntries(alloc, captured);
+        try testing.expectEqual(expected.len, captured.len);
+        for (expected, captured) |path, entry| try testing.expectEqualStrings(path, entry.path);
+
+        const rows = try status(&store, work, alloc);
+        defer {
+            for (rows) |row| alloc.free(row.path);
+            alloc.free(rows);
+        }
+        for (rows) |row| {
+            // The explicit SDT exclusion removes an already captured path.
+            if (std.mem.eql(u8, row.path, "explicit.log")) continue;
+            var found = false;
+            for (expected) |path| found = found or std.mem.eql(u8, path, row.path);
+            try testing.expect(found);
+        }
+
+        const saved = try snapshot(&store, work, "Author", "After ignore rules", 2);
+        const change = try store.readChange(saved);
+        defer object.freeChange(alloc, change);
+        const tree = try store.readTree(change.tree);
+        defer object.freeTree(alloc, tree);
+        try testing.expectEqual(expected.len, tree.entries.len);
+        for (expected, tree.entries) |path, entry| try testing.expectEqualStrings(path, entry.path);
     }
 }
 
